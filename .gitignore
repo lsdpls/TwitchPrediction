@@ -1,0 +1,10 @@
+# OAuth токены и креды — никогда не коммитить!
+.tokens.json
+.env
+
+# Собранный сервис
+build/
+
+# macOS
+.DS_Store
+.claude
