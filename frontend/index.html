@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TwitchPredict</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="toast"></div>
+<div class="modal-overlay" id="modal-overlay">
+  <div class="modal-box">
+    <p id="modal-msg"></p>
+    <div class="modal-actions">
+      <button class="btn btn-resolve" id="modal-ok" data-i18n="modal_ok"></button>
+      <button class="btn btn-save" id="modal-cancel" data-i18n="modal_cancel"></button>
+    </div>
+  </div>
+</div>
+<header>
+  <h1>TwitchPredict</h1>
+  <span class="pill pill-off" id="hdr-status" data-i18n="loading"></span>
+  <div class="hdr-right" id="hdr-right">
+    <select id="lang-select" class="lang-select" onchange="setLang(this.value)">
+      <option value="ru">RU</option>
+      <option value="uk">UA</option>
+      <option value="en">EN</option>
+    </select>
+    <button class="hdr-btn hdr-btn-quit" id="btn-quit" onclick="shutdownApp()" data-i18n="quit"></button>
+  </div>
+</header>
+<main>
+  <!-- Auth screen -->
+  <div class="auth-box" id="auth-screen" style="display:none;">
+    <p style="color:#555;margin-bottom:20px;" data-i18n="auth_hint"></p>
+    <button class="btn-twitch" onclick="startAuth()" data-i18n="auth_btn"></button>
+  </div>
+
+  <!-- Main UI -->
+  <div id="main-ui" style="display:none;">
+    <div class="card" id="active-card">
+      <div class="pred-hdr">
+        <span class="pred-name" id="pred-title"></span>
+        <span class="badge" id="pred-badge"></span>
+        <button class="btn btn-lock btn-lock-sm" id="pred-lock" data-i18n="stop_accept"></button>
+        <span class="pred-timer" id="pred-timer"></span>
+        <button class="btn btn-cancel btn-cancel-sm" id="pred-cancel" data-i18n="cancel_btn"></button>
+      </div>
+      <div class="pred-meta" id="pred-meta"></div>
+      <div class="oc-row-view" id="pred-outcomes"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title" data-i18n="templates"></div>
+      <div class="tmpl-grid" id="tmpl-grid">
+        <div class="no-templates" data-i18n="loading_templates"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title" data-i18n="create_prediction"></div>
+      <div class="form-row">
+        <div class="fg" style="flex:1;min-width:0;">
+          <label><span data-i18n="question_label"></span> <span style="color:#555" data-i18n="question_hint"></span></label>
+          <input class="inp" type="text" id="f-title" maxlength="45" data-i18n-placeholder="question_placeholder">
+        </div>
+        <div class="fg fg-duration">
+          <label data-i18n="duration_label"></label>
+          <input class="inp" type="number" id="f-dur" value="2" min="1" max="30" style="text-align:center;">
+        </div>
+      </div>
+      <div class="oc-inputs" id="oc-list"></div>
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px;">
+        <button class="add-oc" id="btn-add-oc" onclick="addOc()" data-i18n="add_outcome"></button>
+        <span style="font-size:0.72rem;color:#555;" id="oc-hint"></span>
+      </div>
+      <div class="form-actions">
+        <button class="btn btn-launch" id="btn-launch" onclick="launchCustom()" data-i18n="launch"></button>
+        <button class="btn btn-save" onclick="toggleSaveRow()" data-i18n="save_template"></button>
+        <div class="save-row" id="save-row">
+          <input class="inp" type="text" id="f-tmpl-name" data-i18n-placeholder="template_name_placeholder" maxlength="40">
+          <button class="btn btn-save" onclick="saveTemplate()" style="white-space:nowrap" data-i18n="save"></button>
+        </div>
+      </div>
+    </div>
+  </div>
+  <button class="btn-preview" onclick="toggleMockPrediction()">preview</button>
+</main>
+<script src="app.js"></script>
+</body>
+</html>

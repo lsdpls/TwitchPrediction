@@ -1,10 +1,9 @@
-# OAuth токены и креды — никогда не коммитить!
+# OAuth & Credentials
 .tokens.json
 .env
 
-# Собранный сервис
-build/
+build
+!build/appicon.png
 
-# macOS
 .DS_Store
 .claude

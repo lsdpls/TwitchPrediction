@@ -2,12 +2,14 @@ package twitch
 
 import (
 	"fmt"
-	"github.com/lsdpls/TwitchPrediction/internal/auth"
+	"sync"
 
+	"github.com/lsdpls/TwitchPrediction/internal/auth"
 	helix "github.com/nicklaw5/helix/v2"
 )
 
 type Client struct {
+	mu               sync.RWMutex
 	helix            *helix.Client
 	broadcasterID    string
 	broadcasterLogin string
@@ -27,8 +29,11 @@ func NewClient(clientID, clientSecret, redirectURI string) (*Client, error) {
 	c := &Client{helix: h}
 
 	h.OnUserAccessTokenRefreshed(func(newAccessToken, newRefreshToken string) {
-		if c.onTokens != nil {
-			c.onTokens(&auth.Tokens{AccessToken: newAccessToken, RefreshToken: newRefreshToken})
+		c.mu.RLock()
+		fn := c.onTokens
+		c.mu.RUnlock()
+		if fn != nil {
+			fn(&auth.Tokens{AccessToken: newAccessToken, RefreshToken: newRefreshToken})
 		}
 	})
 
@@ -39,9 +44,11 @@ func NewClient(clientID, clientSecret, redirectURI string) (*Client, error) {
 func (c *Client) SetTokens(tokens *auth.Tokens) {
 	c.helix.SetUserAccessToken(tokens.AccessToken)
 	c.helix.SetRefreshToken(tokens.RefreshToken)
+	c.mu.Lock()
 	c.onTokens = func(t *auth.Tokens) {
 		_ = auth.SaveTokens(t)
 	}
+	c.mu.Unlock()
 }
 
 // FetchBroadcasterInfo fetches and caches the broadcaster ID and login from Twitch.
@@ -57,13 +64,17 @@ func (c *Client) FetchBroadcasterInfo() error {
 		return fmt.Errorf("fetch broadcaster info: empty response")
 	}
 	user := resp.Data.Users[0]
+	c.mu.Lock()
 	c.broadcasterID = user.ID
 	c.broadcasterLogin = user.Login
+	c.mu.Unlock()
 	return nil
 }
 
 // BroadcasterLogin returns the cached broadcaster login name (empty if not yet fetched).
 func (c *Client) BroadcasterLogin() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return c.broadcasterLogin
 }
 
@@ -71,9 +82,11 @@ func (c *Client) BroadcasterLogin() string {
 func (c *Client) Reset() {
 	c.helix.SetUserAccessToken("")
 	c.helix.SetRefreshToken("")
+	c.mu.Lock()
 	c.broadcasterID = ""
 	c.broadcasterLogin = ""
 	c.onTokens = nil
+	c.mu.Unlock()
 }
 
 // AuthorizationURL returns the Twitch OAuth URL the user must visit.
@@ -115,8 +128,12 @@ func (c *Client) CreatePrediction(title string, outcomes []string, durationSecs 
 		choices[i] = helix.PredictionChoiceParam{Title: o}
 	}
 
+	c.mu.RLock()
+	id := c.broadcasterID
+	c.mu.RUnlock()
+
 	resp, err := c.helix.CreatePrediction(&helix.CreatePredictionParams{
-		BroadcasterID:    c.broadcasterID,
+		BroadcasterID:    id,
 		Title:            title,
 		Outcomes:         choices,
 		PredictionWindow: durationSecs,
@@ -136,8 +153,12 @@ func (c *Client) CreatePrediction(title string, outcomes []string, durationSecs 
 
 // GetActivePrediction returns the currently ACTIVE or LOCKED prediction, or nil if none.
 func (c *Client) GetActivePrediction() (*helix.Prediction, error) {
+	c.mu.RLock()
+	id := c.broadcasterID
+	c.mu.RUnlock()
+
 	resp, err := c.helix.GetPredictions(&helix.PredictionsParams{
-		BroadcasterID: c.broadcasterID,
+		BroadcasterID: id,
 		First:         "1",
 	})
 	if err != nil {
@@ -178,8 +199,12 @@ type StreamStatus struct {
 
 // GetStreamStatus returns whether the broadcaster is currently live.
 func (c *Client) GetStreamStatus() (*StreamStatus, error) {
+	c.mu.RLock()
+	id := c.broadcasterID
+	c.mu.RUnlock()
+
 	resp, err := c.helix.GetStreams(&helix.StreamsParams{
-		UserIDs: []string{c.broadcasterID},
+		UserIDs: []string{id},
 		First:   1,
 	})
 	if err != nil {
@@ -201,8 +226,12 @@ func (c *Client) GetStreamStatus() (*StreamStatus, error) {
 }
 
 func (c *Client) endPrediction(predictionID, status, winningOutcomeID string) (*helix.Prediction, error) {
+	c.mu.RLock()
+	id := c.broadcasterID
+	c.mu.RUnlock()
+
 	resp, err := c.helix.EndPrediction(&helix.EndPredictionParams{
-		BroadcasterID:    c.broadcasterID,
+		BroadcasterID:    id,
 		ID:               predictionID,
 		Status:           status,
 		WinningOutcomeID: winningOutcomeID,

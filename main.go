@@ -1,19 +1,23 @@
 package main
 
 import (
+	"embed"
 	"fmt"
+	"io/fs"
 	"log"
-	"net"
-	"net/http"
 	"os"
 	"path/filepath"
-	"os/exec"
-	"runtime"
-	"time"
+
 	"github.com/lsdpls/TwitchPrediction/internal/server"
+	"github.com/wailsapp/wails/v2"
+	"github.com/wailsapp/wails/v2/pkg/options"
+	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
 
 	"gopkg.in/yaml.v3"
 )
+
+//go:embed frontend/*
+var assets embed.FS
 
 // Вшиваются при сборке через:
 //
@@ -26,19 +30,6 @@ var (
 type Config struct {
 	Port        int    `yaml:"port"`
 	RedirectURI string `yaml:"redirect_uri"`
-}
-
-func openBrowser(url string) {
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "windows":
-		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
-	case "darwin":
-		cmd = exec.Command("open", url)
-	default:
-		cmd = exec.Command("xdg-open", url)
-	}
-	_ = cmd.Start()
 }
 
 func main() {
@@ -75,24 +66,20 @@ func main() {
 		log.Fatalf("init server: %v", err)
 	}
 
-	url := fmt.Sprintf("http://localhost:%d", cfg.Port)
+	frontendFS, _ := fs.Sub(assets, "frontend")
 
-	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", cfg.Port))
+	err = wails.Run(&options.App{
+		Title:  "TwitchPredict",
+		Width:  900,
+		Height: 700,
+		AssetServer: &assetserver.Options{
+			Assets:  frontendFS,
+			Handler: srv.Handler(),
+		},
+		OnStartup:  srv.OnStartup,
+		OnShutdown: srv.OnShutdown,
+	})
 	if err != nil {
-		// Port already in use — likely a previous instance, just open the browser
-		log.Printf("Port %d already in use, opening browser to existing instance", cfg.Port)
-		openBrowser(url)
-		return
-	}
-
-	log.Printf("TwitchPredict running at %s", url)
-
-	go func() {
-		time.Sleep(300 * time.Millisecond)
-		openBrowser(url)
-	}()
-
-	if err := http.Serve(ln, srv.Handler()); err != nil {
-		log.Fatalf("server: %v", err)
+		log.Fatalf("wails: %v", err)
 	}
 }
