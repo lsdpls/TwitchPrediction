@@ -69,15 +69,18 @@ func main() {
 	frontendFS, _ := fs.Sub(assets, "frontend")
 
 	err = wails.Run(&options.App{
-		Title:  "TwitchPredict",
-		Width:  900,
-		Height: 700,
+		Title:     "TwitchPredict",
+		Width:     900,
+		Height:    700,
+		MinWidth:  560,
+		MinHeight: 400,
 		AssetServer: &assetserver.Options{
 			Assets:  frontendFS,
 			Handler: srv.Handler(),
 		},
-		OnStartup:  srv.OnStartup,
-		OnShutdown: srv.OnShutdown,
+		OnStartup:     srv.OnStartup,
+		OnShutdown:    srv.OnShutdown,
+		OnBeforeClose: srv.OnBeforeClose,
 	})
 	if err != nil {
 		log.Fatalf("wails: %v", err)

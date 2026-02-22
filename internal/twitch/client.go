@@ -8,6 +8,20 @@ import (
 	helix "github.com/nicklaw5/helix/v2"
 )
 
+// APIError represents an HTTP error returned by the Twitch API.
+type APIError struct {
+	Op         string
+	StatusCode int
+	Msg        string
+}
+
+func (e *APIError) Error() string {
+	if e.Msg != "" {
+		return fmt.Sprintf("%s: HTTP %d — %s", e.Op, e.StatusCode, e.Msg)
+	}
+	return fmt.Sprintf("%s: HTTP %d", e.Op, e.StatusCode)
+}
+
 type Client struct {
 	mu               sync.RWMutex
 	helix            *helix.Client
@@ -58,7 +72,7 @@ func (c *Client) FetchBroadcasterInfo() error {
 		return fmt.Errorf("fetch broadcaster info: %w", err)
 	}
 	if resp.StatusCode != 200 {
-		return fmt.Errorf("fetch broadcaster info: HTTP %d — %s", resp.StatusCode, resp.ErrorMessage)
+		return &APIError{Op: "fetch broadcaster info", StatusCode: resp.StatusCode, Msg: resp.ErrorMessage}
 	}
 	if len(resp.Data.Users) == 0 {
 		return fmt.Errorf("fetch broadcaster info: empty response")
@@ -105,7 +119,7 @@ func (c *Client) ExchangeCode(code string) (*auth.Tokens, error) {
 		return nil, fmt.Errorf("exchange code: %w", err)
 	}
 	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("exchange code: HTTP %d", resp.StatusCode)
+		return nil, &APIError{Op: "exchange code", StatusCode: resp.StatusCode}
 	}
 
 	c.helix.SetUserAccessToken(resp.Data.AccessToken)
@@ -142,7 +156,7 @@ func (c *Client) CreatePrediction(title string, outcomes []string, durationSecs 
 		return nil, fmt.Errorf("create prediction: %w", err)
 	}
 	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("create prediction: HTTP %d — %s", resp.StatusCode, resp.ErrorMessage)
+		return nil, &APIError{Op: "create prediction", StatusCode: resp.StatusCode, Msg: resp.ErrorMessage}
 	}
 	if len(resp.Data.Predictions) == 0 {
 		return nil, fmt.Errorf("create prediction: empty response")
@@ -165,7 +179,7 @@ func (c *Client) GetActivePrediction() (*helix.Prediction, error) {
 		return nil, fmt.Errorf("get predictions: %w", err)
 	}
 	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("get predictions: HTTP %d — %s", resp.StatusCode, resp.ErrorMessage)
+		return nil, &APIError{Op: "get predictions", StatusCode: resp.StatusCode, Msg: resp.ErrorMessage}
 	}
 	for _, p := range resp.Data.Predictions {
 		if p.Status == "ACTIVE" || p.Status == "LOCKED" {
@@ -211,7 +225,7 @@ func (c *Client) GetStreamStatus() (*StreamStatus, error) {
 		return nil, fmt.Errorf("get streams: %w", err)
 	}
 	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("get streams: HTTP %d — %s", resp.StatusCode, resp.ErrorMessage)
+		return nil, &APIError{Op: "get streams", StatusCode: resp.StatusCode, Msg: resp.ErrorMessage}
 	}
 	if len(resp.Data.Streams) == 0 {
 		return &StreamStatus{Live: false}, nil
@@ -240,7 +254,7 @@ func (c *Client) endPrediction(predictionID, status, winningOutcomeID string) (*
 		return nil, fmt.Errorf("end prediction (%s): %w", status, err)
 	}
 	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("end prediction (%s): HTTP %d — %s", status, resp.StatusCode, resp.ErrorMessage)
+		return nil, &APIError{Op: fmt.Sprintf("end prediction (%s)", status), StatusCode: resp.StatusCode, Msg: resp.ErrorMessage}
 	}
 	if len(resp.Data.Predictions) == 0 {
 		return nil, fmt.Errorf("end prediction (%s): empty response", status)

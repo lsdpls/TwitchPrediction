@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -40,6 +41,8 @@ type Server struct {
 	wailsCtx      context.Context
 	oauthMu       sync.Mutex
 	oauthSrv      *http.Server
+	quitting      bool
+	quittingMu    sync.Mutex
 }
 
 func New(cfg Config) (*Server, error) {
@@ -69,6 +72,20 @@ func (s *Server) OnStartup(ctx context.Context) {
 }
 
 func (s *Server) OnShutdown(ctx context.Context) {}
+
+// OnBeforeClose is called by Wails when the user tries to close the window.
+// Returns false (allow close) if shutdown was already confirmed; otherwise
+// emits an event so JS can show a confirmation dialog and returns true (prevent close).
+func (s *Server) OnBeforeClose(ctx context.Context) bool {
+	s.quittingMu.Lock()
+	q := s.quitting
+	s.quittingMu.Unlock()
+	if q {
+		return false
+	}
+	wailsRuntime.EventsEmit(ctx, "window:close-requested")
+	return true
+}
 
 func loadUserTemplates() ([]PredictionTemplate, error) {
 	data, err := os.ReadFile(userTemplatesFile)
@@ -227,6 +244,9 @@ func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(http.StatusOK)
 	go func() {
+		s.quittingMu.Lock()
+		s.quitting = true
+		s.quittingMu.Unlock()
 		if s.wailsCtx != nil {
 			wailsRuntime.Quit(s.wailsCtx)
 		} else {
@@ -238,13 +258,12 @@ func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
 // --- Stream ---
 
 func (s *Server) handleStreamStatus(w http.ResponseWriter, r *http.Request) {
-	if s.twitch.BroadcasterLogin() == "" {
-		jsonError(w, "err:not_authenticated", http.StatusUnauthorized)
+	if !s.requireAuth(w) {
 		return
 	}
 	st, err := s.twitch.GetStreamStatus()
 	if err != nil {
-		jsonError(w, err.Error(), http.StatusInternalServerError)
+		s.handleTwitchErr(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -349,13 +368,12 @@ func (s *Server) handleDeleteTemplate(w http.ResponseWriter, r *http.Request) {
 // --- Predictions ---
 
 func (s *Server) handleGetActive(w http.ResponseWriter, r *http.Request) {
-	if s.twitch.BroadcasterLogin() == "" {
-		jsonError(w, "err:not_authenticated", http.StatusUnauthorized)
+	if !s.requireAuth(w) {
 		return
 	}
 	p, err := s.twitch.GetActivePrediction()
 	if err != nil {
-		jsonError(w, err.Error(), http.StatusInternalServerError)
+		s.handleTwitchErr(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -365,6 +383,9 @@ func (s *Server) handleGetActive(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleLaunch(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.requireAuth(w) {
 		return
 	}
 	var req struct {
@@ -382,7 +403,7 @@ func (s *Server) handleLaunch(w http.ResponseWriter, r *http.Request) {
 	}
 	p, err := s.twitch.CreatePrediction(req.Title, req.Outcomes, req.Duration)
 	if err != nil {
-		jsonError(w, err.Error(), http.StatusInternalServerError)
+		s.handleTwitchErr(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -392,6 +413,9 @@ func (s *Server) handleLaunch(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.requireAuth(w) {
 		return
 	}
 	var req struct {
@@ -411,7 +435,7 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 	s.tmplMu.RUnlock()
 	p, err := s.twitch.CreatePrediction(t.Title, t.Outcomes, t.DurationSeconds)
 	if err != nil {
-		jsonError(w, err.Error(), http.StatusInternalServerError)
+		s.handleTwitchErr(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -423,6 +447,9 @@ func (s *Server) handleLock(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.requireAuth(w) {
+		return
+	}
 	var req struct {
 		ID string `json:"id"`
 	}
@@ -432,7 +459,7 @@ func (s *Server) handleLock(w http.ResponseWriter, r *http.Request) {
 	}
 	p, err := s.twitch.LockPrediction(req.ID)
 	if err != nil {
-		jsonError(w, err.Error(), http.StatusInternalServerError)
+		s.handleTwitchErr(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -442,6 +469,9 @@ func (s *Server) handleLock(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.requireAuth(w) {
 		return
 	}
 	var req struct {
@@ -454,7 +484,7 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 	}
 	p, err := s.twitch.ResolvePrediction(req.ID, req.OutcomeID)
 	if err != nil {
-		jsonError(w, err.Error(), http.StatusInternalServerError)
+		s.handleTwitchErr(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -466,6 +496,9 @@ func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.requireAuth(w) {
+		return
+	}
 	var req struct {
 		ID string `json:"id"`
 	}
@@ -475,7 +508,7 @@ func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 	}
 	p, err := s.twitch.CancelPrediction(req.ID)
 	if err != nil {
-		jsonError(w, err.Error(), http.StatusInternalServerError)
+		s.handleTwitchErr(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -483,6 +516,25 @@ func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 }
 
 // --- Helpers ---
+
+func (s *Server) requireAuth(w http.ResponseWriter) bool {
+	if s.twitch.BroadcasterLogin() == "" {
+		jsonError(w, "err:not_authenticated", http.StatusUnauthorized)
+		return false
+	}
+	return true
+}
+
+func (s *Server) handleTwitchErr(w http.ResponseWriter, err error) {
+	var apiErr *twitch.APIError
+	if errors.As(err, &apiErr) && apiErr.StatusCode == 401 {
+		s.twitch.Reset()
+		_ = auth.DeleteTokens()
+		jsonError(w, "err:not_authenticated", http.StatusUnauthorized)
+		return
+	}
+	jsonError(w, err.Error(), http.StatusInternalServerError)
+}
 
 func validatePrediction(title string, outcomes []string, durationSecs int) error {
 	if len(title) == 0 {
@@ -505,7 +557,7 @@ func validatePrediction(title string, outcomes []string, durationSecs int) error
 			return fmt.Errorf("err:outcome_long")
 		}
 	}
-	if durationSecs < 1 || durationSecs > 1800 {
+	if durationSecs < 30 || durationSecs > 1800 {
 		return fmt.Errorf("err:duration_range")
 	}
 	return nil
@@ -515,5 +567,6 @@ func jsonError(w http.ResponseWriter, msg string, code int) {
 	log.Printf("ERR %d: %s", code, msg)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
-	fmt.Fprintf(w, `{"error":%q}`, msg)
+	data, _ := json.Marshal(msg)
+	fmt.Fprintf(w, `{"error":%s}`, data)
 }

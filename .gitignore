@@ -2,8 +2,10 @@
 .tokens.json
 .env
 
-build
+build/*
 !build/appicon.png
+
+frontend/wailsjs/
 
 .DS_Store
 .claude

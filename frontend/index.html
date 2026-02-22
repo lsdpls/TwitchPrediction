@@ -26,7 +26,7 @@
       <option value="uk">UA</option>
       <option value="en">EN</option>
     </select>
-    <button class="hdr-btn hdr-btn-quit" id="btn-quit" onclick="shutdownApp()" data-i18n="quit"></button>
+    <button class="hdr-btn hdr-btn-quit" id="btn-quit" onclick="confirmQuit()" data-i18n="quit"></button>
   </div>
 </header>
 <main>
@@ -41,10 +41,12 @@
     <div class="card" id="active-card">
       <div class="pred-hdr">
         <span class="pred-name" id="pred-title"></span>
-        <span class="badge" id="pred-badge"></span>
-        <button class="btn btn-lock btn-lock-sm" id="pred-lock" data-i18n="stop_accept"></button>
-        <span class="pred-timer" id="pred-timer"></span>
-        <button class="btn btn-cancel btn-cancel-sm" id="pred-cancel" data-i18n="cancel_btn"></button>
+        <div class="pred-controls">
+          <span class="badge" id="pred-badge"></span>
+          <button class="btn btn-lock btn-lock-sm" id="pred-lock" data-i18n="stop_accept"></button>
+          <span class="pred-timer" id="pred-timer"></span>
+          <button class="btn btn-cancel btn-cancel-sm" id="pred-cancel" data-i18n="cancel_btn"></button>
+        </div>
       </div>
       <div class="pred-meta" id="pred-meta"></div>
       <div class="oc-row-view" id="pred-outcomes"></div>
@@ -84,7 +86,6 @@
       </div>
     </div>
   </div>
-  <button class="btn-preview" onclick="toggleMockPrediction()">preview</button>
 </main>
 <script src="app.js"></script>
 </body>

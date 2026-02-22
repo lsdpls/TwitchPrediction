@@ -28,6 +28,7 @@ const LANGS = {
     auth_error: 'Ошибка авторизации: ',
     cancel_confirm: 'Отменить ставку? Поинты вернутся участникам.',
     resolve_confirm: 'Засчитать исход: «{title}»?',
+    quit_confirm: 'Выйти из приложения?',
     yes: 'Да', no: 'Нет', dur_min: 'мин', dur_sec: 'сек', delete_title: 'Удалить',
     persons: 'чел', modal_ok: 'Подтвердить', modal_cancel: 'Отмена',
     // Server error codes
@@ -42,6 +43,7 @@ const LANGS = {
     err_save_failed: 'Не удалось сохранить',
     err_index_range: 'Шаблон не найден',
     err_auth_start: 'Не удалось начать авторизацию',
+    session_expired: 'Сессия истекла, войдите снова',
   },
   uk: {
     loading: 'завантаження...', not_authorized: 'не авторизовано',
@@ -71,6 +73,7 @@ const LANGS = {
     auth_error: 'Помилка авторизації: ',
     cancel_confirm: 'Скасувати ставку? Поінти повернуться учасникам.',
     resolve_confirm: 'Зарахувати результат: «{title}»?',
+    quit_confirm: 'Вийти з програми?',
     yes: 'Так', no: 'Ні', dur_min: 'хв', dur_sec: 'сек', delete_title: 'Видалити',
     persons: 'осіб', modal_ok: 'Підтвердити', modal_cancel: 'Скасувати',
     err_question_empty: 'Потрібне питання для ставки',
@@ -84,6 +87,7 @@ const LANGS = {
     err_save_failed: 'Не вдалося зберегти',
     err_index_range: 'Шаблон не знайдено',
     err_auth_start: 'Не вдалося розпочати авторизацію',
+    session_expired: 'Сесія закінчилася, увійдіть знову',
   },
   en: {
     loading: 'loading...', not_authorized: 'not authorized',
@@ -113,6 +117,7 @@ const LANGS = {
     auth_error: 'Auth error: ',
     cancel_confirm: 'Cancel prediction? Points will be refunded.',
     resolve_confirm: 'Resolve outcome: "{title}"?',
+    quit_confirm: 'Exit the application?',
     yes: 'Yes', no: 'No', dur_min: 'min', dur_sec: 'sec', delete_title: 'Delete',
     persons: '', modal_ok: 'Confirm', modal_cancel: 'Cancel',
     err_question_empty: 'Prediction question is required',
@@ -126,6 +131,7 @@ const LANGS = {
     err_save_failed: 'Failed to save',
     err_index_range: 'Template not found',
     err_auth_start: 'Failed to start authorization',
+    session_expired: 'Session expired, please sign in again',
   }
 };
 
@@ -181,6 +187,9 @@ let _templateCache = [];
 let _activePrediction = null;
 let _streamData = null;
 let _uiReady = false;
+let _devMode = false;
+let _devMock = null;
+let _authExpired = false;
 
 // --- Init ---
 async function init() {
@@ -203,6 +212,13 @@ function showAuthScreen() {
   if (hdr) hdr.textContent = t('not_authorized');
 }
 
+function handleAuthExpired() {
+  if (_authExpired) return;
+  _authExpired = true;
+  toast(t('session_expired'));
+  showAuthScreen();
+}
+
 const LOGOUT_SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>';
 
 function showMainUI(login) {
@@ -215,10 +231,13 @@ function showMainUI(login) {
   const hdrStatus = document.getElementById('hdr-status');
   if (hdrStatus) hdrStatus.remove();
 
+  const userRow = document.createElement('div');
+  userRow.className = 'hdr-user-row';
+
   const userPill = document.createElement('span');
   userPill.className = 'pill pill-user';
   userPill.textContent = login;
-  header.insertBefore(userPill, hdrRight);
+  userRow.appendChild(userPill);
 
   const logoutBtn = document.createElement('button');
   logoutBtn.className = 'hdr-btn hdr-btn-logout';
@@ -226,13 +245,15 @@ function showMainUI(login) {
   logoutBtn.setAttribute('data-i18n-title', 'logout_title');
   logoutBtn.title = t('logout_title');
   logoutBtn.onclick = () => { fetch('/auth/logout', {method: 'POST'}).then(() => location.reload()); };
-  header.insertBefore(logoutBtn, hdrRight);
+  userRow.appendChild(logoutBtn);
 
   const streamBadge = document.createElement('span');
   streamBadge.className = 'pill pill-off';
   streamBadge.id = 'stream-badge';
   streamBadge.textContent = t('offline');
-  header.insertBefore(streamBadge, hdrRight);
+  userRow.appendChild(streamBadge);
+
+  header.insertBefore(userRow, hdrRight);
 
   _uiReady = true;
 
@@ -254,12 +275,17 @@ function startAuth() {
     .catch(e => toast(t('auth_error') + e.message));
 }
 
+let _authPollInterval = null;
 function pollAuthDone() {
-  const interval = setInterval(async () => {
+  if (_authPollInterval) clearInterval(_authPollInterval);
+  let attempts = 0;
+  _authPollInterval = setInterval(async () => {
+    if (++attempts > 150) { clearInterval(_authPollInterval); _authPollInterval = null; return; }
     try {
       const status = await fetch('/api/status').then(r => r.json());
       if (status.authenticated) {
-        clearInterval(interval);
+        clearInterval(_authPollInterval);
+        _authPollInterval = null;
         location.reload();
       }
     } catch (_) {}
@@ -327,8 +353,8 @@ function addOc(val) {
   row.className = 'oc-input-row';
   row.id = 'row-' + id;
   const n = ocCount() + 1;
-  row.innerHTML = `<input class="inp" type="text" id="${id}" maxlength="25" placeholder="${t('outcome_placeholder', { n })}" value="${val || ''}">
-    <button class="btn-del" onclick="removeOc('${id}')" title="${t('delete_title')}">✕</button>`;
+  row.innerHTML = `<input class="inp" type="text" id="${id}" maxlength="25" placeholder="${t('outcome_placeholder', { n })}" value="${esc(val || '')}">
+    <button class="btn-del" onclick="removeOc('${id}')" title="${esc(t('delete_title'))}">✕</button>`;
   document.getElementById('oc-list').appendChild(row);
   updateOcControls();
 }
@@ -356,7 +382,7 @@ function updateStreamBadge() {
   const b = document.getElementById('stream-badge');
   if (!b) return;
   if (_streamData && _streamData.Live) {
-    b.textContent = '🔴 ' + (_streamData.ViewerCount || 0).toLocaleString(currentLang) + ' ' + t('viewers');
+    b.innerHTML = '<b class="live-label">LIVE</b> ' + (_streamData.ViewerCount || 0).toLocaleString(currentLang);
     b.className = 'pill pill-live';
   } else {
     b.textContent = t('offline');
@@ -365,8 +391,11 @@ function updateStreamBadge() {
 }
 
 async function pollStream() {
+  if (_devMode) return;
   try {
-    _streamData = await fetch('/stream/status').then(r => r.json());
+    const r = await fetch('/stream/status');
+    if (r.status === 401) { handleAuthExpired(); return; }
+    _streamData = r.ok ? await r.json() : null;
     updateStreamBadge();
   } catch (_) {}
 }
@@ -407,7 +436,7 @@ function renderTemplates(list) {
       + '</div>' + delBtn + '</div>'
       + '<div class="tmpl-outcomes-list">' + (tmpl.outcomes || []).map(esc).join(' · ') + '</div>'
       + '<div class="tmpl-footer">'
-      + '<button class="btn-run" onclick="startTmpl(' + tmpl.index + ')" data-tmpl>' + esc(t('run')) + '</button>'
+      + '<button class="btn-run" onclick="startTmpl(' + tmpl.index + ')" data-tmpl' + ((_activePrediction || _devMock) ? ' disabled' : '') + '>' + esc(t('run')) + '</button>'
       + '<div class="tmpl-dur-badge">' + timerSvg + ' ' + durMin + ' ' + esc(t('dur_min')) + '</div>'
       + '</div>'
       + '</div>';
@@ -425,6 +454,8 @@ async function saveTemplate() {
   try {
     await post('/templates/save', { name, title, outcomes, duration_seconds: dur });
     toast(t('template_saved') + ': ' + name, 'ok');
+    document.getElementById('f-tmpl-name').value = '';
+    document.getElementById('save-row').classList.remove('show');
     loadTemplates();
   } catch (e) { toast(t('error_prefix') + e.message); }
 }
@@ -493,11 +524,21 @@ function renderActive(p) {
 
   // Clickable outcomes — click to resolve with confirmation
   document.getElementById('pred-outcomes').innerHTML = (p.outcomes || []).map((o, i) =>
-    `<div class="oc oc${i % 4} oc-clickable" onclick="confirmResolve('${p.id}','${o.id}','${esc(o.title)}')">`
+    `<div class="oc oc${i % 4} oc-clickable" data-pred-id="${esc(p.id)}" data-outcome-id="${esc(o.id)}" data-outcome-title="${esc(o.title)}">`
     + `<div class="oc-t">${esc(o.title)}</div>`
     + `<div class="oc-s">${o.users || 0} ${t('persons')} · ${(o.channel_points || 0).toLocaleString(currentLang)} pts</div>`
     + `</div>`
   ).join('');
+  equalizeOutcomes();
+}
+
+function equalizeOutcomes() {
+  const items = [...document.querySelectorAll('#pred-outcomes .oc')];
+  if (items.length < 2) return;
+  // flex: 0 0 max-content — grow=0 so item doesn't fill the row, basis=max-content so it's its natural size
+  items.forEach(el => { el.style.flex = '0 0 max-content'; });
+  const maxW = Math.max(...items.map(el => el.offsetWidth));
+  items.forEach(el => { el.style.flex = ''; el.style.minWidth = maxW + 'px'; });
 }
 
 function startPredTimer(p) {
@@ -535,6 +576,7 @@ function stopPredTimer() {
 // --- API ---
 async function post(url, body) {
   const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  if (r.status === 401) { handleAuthExpired(); throw new Error(t('session_expired')); }
   const d = await r.json();
   if (!r.ok || d.error) throw new Error(translateError(d.error || 'HTTP ' + r.status));
   return d;
@@ -545,9 +587,10 @@ async function shutdownApp() {
 }
 
 async function pollPrediction() {
-  if (_mockActive) return;
+  if (_devMode) return;
   try {
     const r = await fetch('/predictions/active');
+    if (r.status === 401) { handleAuthExpired(); return; }
     _activePrediction = r.ok ? await r.json() : null;
     renderActive(_activePrediction);
   } catch (_) {}
@@ -575,6 +618,14 @@ async function startTmpl(index) {
 }
 
 async function lockPred(id) {
+  if (_devMode) {
+    if (_devMock) {
+      _devMock = Object.assign({}, _devMock, { status: 'LOCKED' });
+      renderActive(_devMock);
+    }
+    devLog('dev: lock → LOCKED');
+    return;
+  }
   try {
     _activePrediction = await post('/predictions/lock', { id });
     renderActive(_activePrediction);
@@ -582,6 +633,14 @@ async function lockPred(id) {
 }
 
 function confirmResolve(id, outcome_id, title) {
+  if (_devMode) {
+    showConfirm(t('resolve_confirm', { title }), () => {
+      _devMock = null;
+      renderActive(null);
+      devLog('dev: resolve "' + title + '" → cleared');
+    });
+    return;
+  }
   showConfirm(t('resolve_confirm', { title }), () => resolvePred(id, outcome_id));
 }
 
@@ -595,6 +654,13 @@ async function resolvePred(id, outcome_id) {
 }
 
 function cancelPred(id) {
+  if (_devMode) {
+    showConfirm(t('cancel_confirm'), () => {
+      devClearPrediction();
+      devLog('dev: cancel → cleared');
+    });
+    return;
+  }
   showConfirm(t('cancel_confirm'), async () => {
     try {
       await post('/predictions/cancel', { id });
@@ -605,106 +671,232 @@ function cancelPred(id) {
   });
 }
 
-// --- Mock preview ---
-let _mockActive = false;
-let _mockIndex = 0;
-function mockTime(secsFromNow) { return new Date(Date.now() + secsFromNow * 1000).toISOString(); }
-function buildMocks() { return [
-  // 1. Минимум: короткий, 2 исхода, мало людей, 1 мин осталась
-  { id: 'm', title: 'W?', status: 'ACTIVE', prediction_window: 60, created_at: mockTime(-0), outcomes: [
-    { id: 'o1', title: 'W', users: 2, channel_points: 100 },
-    { id: 'o2', title: 'L', users: 1, channel_points: 50 },
-  ]},
-  // 2. Обычный, 2 мин, осталось ~90 сек
-  { id: 'm', title: 'Победим в этой катке?', status: 'ACTIVE', prediction_window: 120, created_at: mockTime(-30), outcomes: [
-    { id: 'o1', title: 'Да', users: 47, channel_points: 38200 },
-    { id: 'o2', title: 'Нет', users: 31, channel_points: 24500 },
-  ]},
-  // 3. LOCKED, 4 исхода, длинный вопрос (таймер истёк)
-  { id: 'm', title: 'Угадайте какого персонажа я выберу в следующем раунде ранкеда', status: 'LOCKED', prediction_window: 120, created_at: mockTime(-200), outcomes: [
-    { id: 'o1', title: 'Воин', users: 120, channel_points: 95000 },
-    { id: 'o2', title: 'Маг', users: 88, channel_points: 71200 },
-    { id: 'o3', title: 'Лучник', users: 45, channel_points: 32000 },
-    { id: 'o4', title: 'Хилер', users: 15, channel_points: 8400 },
-  ]},
-  // 4. Огромные числа, 5 мин, осталось ~4:10
-  { id: 'm', title: 'Выживу?', status: 'ACTIVE', prediction_window: 300, created_at: mockTime(-50), outcomes: [
-    { id: 'o1', title: 'Выживет', users: 1842, channel_points: 1250000 },
-    { id: 'o2', title: 'Сдохнет', users: 3201, channel_points: 2870000 },
-  ]},
-  // 5. 5 исходов, 3 мин, осталось ~25 сек (почти истекает!)
-  { id: 'm', title: 'Сколько килов будет в конце матча у стримера?', status: 'ACTIVE', prediction_window: 180, created_at: mockTime(-155), outcomes: [
-    { id: 'o1', title: '0-5', users: 210, channel_points: 180000 },
-    { id: 'o2', title: '6-10', users: 340, channel_points: 420000 },
-    { id: 'o3', title: '11-15', users: 150, channel_points: 195000 },
-    { id: 'o4', title: '16-20', users: 55, channel_points: 62000 },
-    { id: 'o5', title: '20+', users: 12, channel_points: 15000 },
-  ]},
-  // 6. LOCKED, мало людей
-  { id: 'm', title: 'W или L?', status: 'LOCKED', prediction_window: 60, created_at: mockTime(-120), outcomes: [
-    { id: 'o1', title: 'W', users: 5, channel_points: 500 },
-    { id: 'o2', title: 'L', users: 3, channel_points: 200 },
-  ]},
-  // 7. Длинный вопрос (45 симв.), 10 мин, осталось ~8 мин
-  { id: 'm', title: 'Какой будет счёт в конце этого матча????', status: 'ACTIVE', prediction_window: 600, created_at: mockTime(-120), outcomes: [
-    { id: 'o1', title: '2-0', users: 400, channel_points: 310000 },
-    { id: 'o2', title: '2-1', users: 550, channel_points: 480000 },
-    { id: 'o3', title: '1-2', users: 320, channel_points: 270000 },
-    { id: 'o4', title: '0-2', users: 180, channel_points: 95000 },
-  ]},
-  // 8. Длинные исходы, LOCKED
-  { id: 'm', title: 'Что произойдёт дальше?', status: 'LOCKED', prediction_window: 120, created_at: mockTime(-300), outcomes: [
-    { id: 'o1', title: 'Победит в одну калиточку', users: 89, channel_points: 67000 },
-    { id: 'o2', title: 'Проиграет позорно сливши', users: 134, channel_points: 102000 },
-    { id: 'o3', title: 'Будет ничья и овертайм!', users: 42, channel_points: 28000 },
-  ]},
-  // 9. 10 исходов — максимум, 30 мин, осталось ~22 мин
-  { id: 'm', title: 'На каком месте финишируем?', status: 'ACTIVE', prediction_window: 1800, created_at: mockTime(-480), outcomes: [
-    { id: 'o1', title: '1 место', users: 30, channel_points: 45000 },
-    { id: 'o2', title: '2 место', users: 55, channel_points: 62000 },
-    { id: 'o3', title: '3 место', users: 80, channel_points: 71000 },
-    { id: 'o4', title: '4 место', users: 65, channel_points: 50000 },
-    { id: 'o5', title: '5 место', users: 45, channel_points: 33000 },
-    { id: 'o6', title: '6 место', users: 30, channel_points: 20000 },
-    { id: 'o7', title: '7 место', users: 20, channel_points: 12000 },
-    { id: 'o8', title: '8 место', users: 15, channel_points: 8000 },
-    { id: 'o9', title: '9 место', users: 10, channel_points: 5000 },
-    { id: 'o10', title: '10 место', users: 8, channel_points: 3000 },
-  ]},
-  // 10. Нулевые ставки, только открыли, 2 мин
-  { id: 'm', title: 'Первая кровь за нас?', status: 'ACTIVE', prediction_window: 120, created_at: mockTime(-3), outcomes: [
-    { id: 'o1', title: 'Да', users: 0, channel_points: 0 },
-    { id: 'o2', title: 'Нет', users: 0, channel_points: 0 },
-  ]},
-  // 11. Один чел всё поставил, LOCKED
-  { id: 'm', title: 'Затащит соло?', status: 'LOCKED', prediction_window: 60, created_at: mockTime(-180), outcomes: [
-    { id: 'o1', title: 'Затащит', users: 1, channel_points: 999999 },
-    { id: 'o2', title: 'Не затащит', users: 0, channel_points: 0 },
-  ]},
-  // 12. Английский, 5 мин, осталось ~3 мин
-  { id: 'm', title: 'Which team wins the grand final?', status: 'ACTIVE', prediction_window: 300, created_at: mockTime(-120), outcomes: [
-    { id: 'o1', title: 'Team Liquid', users: 2100, channel_points: 5400000 },
-    { id: 'o2', title: 'Cloud9', users: 1800, channel_points: 4200000 },
-    { id: 'o3', title: 'Fnatic', users: 950, channel_points: 1800000 },
-    { id: 'o4', title: 'G2 Esports', users: 1200, channel_points: 2900000 },
-  ]},
-];}
-let _mocks = [];
-function toggleMockPrediction() {
-  if (!_mockActive) {
-    _mockActive = true;
-    _mocks = buildMocks();
-    _mockIndex = 0;
-  } else {
-    _mockIndex++;
-    if (_mockIndex >= _mocks.length) {
-      _mockActive = false;
-      renderActive(_activePrediction);
-      return;
-    }
-  }
-  renderActive(_mocks[_mockIndex]);
+// --- Quit confirmation ---
+function confirmQuit() {
+  showConfirm(t('quit_confirm'), shutdownApp);
 }
+
+// --- Dev mode ---
+let _devClickCount = 0;
+let _devClickTimer = null;
+
+function initDevTrigger() {
+  const h1 = document.querySelector('header h1');
+  if (!h1) return;
+  h1.style.cursor = 'default';
+  h1.addEventListener('click', () => {
+    _devClickCount++;
+    clearTimeout(_devClickTimer);
+    _devClickTimer = setTimeout(() => { _devClickCount = 0; }, 600);
+    if (_devClickCount >= 3) {
+      _devClickCount = 0;
+      toggleDevMode();
+    }
+  });
+}
+
+function toggleDevMode() {
+  _devMode = !_devMode;
+  if (_devMode) {
+    let panel = document.getElementById('dev-panel');
+    if (!panel) {
+      panel = createDevPanel();
+      document.querySelector('main').appendChild(panel);
+    }
+    panel.style.display = '';
+    devLog('Dev mode ON — polling paused');
+  } else {
+    _devMock = null;
+    const panel = document.getElementById('dev-panel');
+    if (panel) panel.style.display = 'none';
+    pollPrediction();
+    pollStream();
+  }
+}
+
+function devLog(msg) {
+  const log = document.getElementById('dev-log');
+  if (!log) return;
+  const ts = new Date().toLocaleTimeString('en', { hour12: false });
+  const entry = document.createElement('div');
+  entry.className = 'dev-log-entry';
+  entry.textContent = ts + '  ' + msg;
+  log.appendChild(entry);
+  log.scrollTop = log.scrollHeight;
+}
+
+function createDevOcRow(num) {
+  const row = document.createElement('div');
+  row.className = 'dev-oc-row';
+  row.innerHTML =
+    '<span class="dev-oc-num">' + num + '</span>' +
+    '<input class="dev-inp dev-inp-title" type="text" placeholder="outcome ' + num + '">' +
+    '<input class="dev-inp dev-inp-sm" type="number" value="0" placeholder="users">' +
+    '<input class="dev-inp dev-inp-md" type="number" value="0" placeholder="pts">' +
+    '<button class="dev-oc-remove" onclick="devRemoveOcRow(this)" title="remove">×</button>';
+  return row;
+}
+
+function devAddOcRow() {
+  const list = document.getElementById('dev-oc-list');
+  const rows = list.querySelectorAll('.dev-oc-row');
+  if (rows.length >= 10) return;
+  list.appendChild(createDevOcRow(rows.length + 1));
+  devUpdateOcRows();
+}
+
+function devRemoveOcRow(btn) {
+  const list = document.getElementById('dev-oc-list');
+  if (list.querySelectorAll('.dev-oc-row').length <= 2) return;
+  btn.closest('.dev-oc-row').remove();
+  devUpdateOcRows();
+}
+
+function devUpdateOcRows(listEl) {
+  const list = listEl || document.getElementById('dev-oc-list');
+  if (!list) return;
+  const rows = list.querySelectorAll('.dev-oc-row');
+  rows.forEach((row, i) => {
+    row.querySelector('.dev-oc-num').textContent = i + 1;
+    const inp = row.querySelector('.dev-inp-title');
+    if (inp) inp.placeholder = 'outcome ' + (i + 1);
+    const rmBtn = row.querySelector('.dev-oc-remove');
+    if (rmBtn) rmBtn.style.visibility = rows.length > 2 ? '' : 'hidden';
+  });
+  const addBtn = list.closest('#dev-panel') ? list.closest('#dev-panel').querySelector('#dev-add-oc-btn') : document.getElementById('dev-add-oc-btn');
+  if (addBtn) addBtn.disabled = rows.length >= 10;
+}
+
+function createDevPanel() {
+  const panel = document.createElement('div');
+  panel.id = 'dev-panel';
+  panel.className = 'dev-panel';
+  panel.innerHTML =
+    '<div class="dev-hdr">' +
+      '<span class="dev-title">⚙ DEV MODE — polling paused</span>' +
+      '<button class="dev-btn dev-btn-exit" onclick="toggleDevMode()">✕ exit dev</button>' +
+    '</div>' +
+    '<div class="dev-cols">' +
+      '<div class="dev-col">' +
+        '<div class="dev-section-title">Mock prediction</div>' +
+        '<div class="dev-row">' +
+          '<select id="dev-pred-status" class="dev-inp">' +
+            '<option value="ACTIVE">ACTIVE</option>' +
+            '<option value="LOCKED">LOCKED</option>' +
+          '</select>' +
+          '<input id="dev-pred-window" class="dev-inp dev-inp-sm" type="number" value="120" title="window (sec)">' +
+          '<span class="dev-label">sec</span>' +
+        '</div>' +
+        '<div class="dev-row">' +
+          '<input id="dev-pred-title" class="dev-inp dev-inp-wide" type="text" placeholder="Prediction title">' +
+        '</div>' +
+        '<div class="dev-oc-header"><span>title</span><span>users</span><span>pts</span></div>' +
+        '<div id="dev-oc-list"></div>' +
+        '<div style="margin-bottom:8px">' +
+          '<button id="dev-add-oc-btn" class="dev-btn" onclick="devAddOcRow()">+ outcome</button>' +
+        '</div>' +
+        '<div class="dev-row">' +
+          '<button class="dev-btn" onclick="devRenderPrediction()">Render</button>' +
+          '<button class="dev-btn" onclick="devLoadCurrent()">Load current</button>' +
+          '<button class="dev-btn dev-btn-danger" onclick="devClearPrediction()">Clear</button>' +
+        '</div>' +
+        '<div class="dev-section-title" style="margin-top:12px">Mock stream</div>' +
+        '<div class="dev-row">' +
+          '<label class="dev-check-label"><input id="dev-stream-live" type="checkbox"> Live</label>' +
+          '<input id="dev-stream-viewers" class="dev-inp dev-inp-sm" type="number" value="0" placeholder="viewers">' +
+          '<button class="dev-btn" onclick="devApplyStream()">Apply</button>' +
+        '</div>' +
+      '</div>' +
+      '<div class="dev-col dev-log-col">' +
+        '<div class="dev-section-title">Log</div>' +
+        '<div id="dev-log" class="dev-log"></div>' +
+        '<button class="dev-btn" style="margin-top:4px;font-size:0.68rem" onclick="document.getElementById(\'dev-log\').innerHTML=\'\'">clear log</button>' +
+      '</div>' +
+    '</div>';
+
+  const list = panel.querySelector('#dev-oc-list');
+  list.appendChild(createDevOcRow(1));
+  list.appendChild(createDevOcRow(2));
+  devUpdateOcRows(list);
+
+  return panel;
+}
+
+function devRenderPrediction() {
+  const status = document.getElementById('dev-pred-status').value;
+  const title = document.getElementById('dev-pred-title').value || 'Mock Prediction';
+  const predWindow = parseInt(document.getElementById('dev-pred-window').value) || 120;
+  const outcomes = [];
+  document.querySelectorAll('#dev-oc-list .dev-oc-row').forEach((row, i) => {
+    const titleInp = row.querySelector('.dev-inp-title');
+    if (!titleInp || !titleInp.value.trim()) return;
+    const usersInp = row.querySelector('.dev-inp-sm');
+    const ptsInp = row.querySelector('.dev-inp-md');
+    outcomes.push({
+      id: 'dev-oc' + (i + 1),
+      title: titleInp.value.trim(),
+      users: parseInt(usersInp ? usersInp.value : '0') || 0,
+      channel_points: parseInt(ptsInp ? ptsInp.value : '0') || 0,
+    });
+  });
+  if (outcomes.length < 2) { devLog('ERROR: need at least 2 outcomes'); return; }
+  const secsElapsed = status === 'LOCKED' ? predWindow + 60 : 0;
+  const mock = {
+    id: 'dev-mock', title, status,
+    prediction_window: predWindow,
+    created_at: new Date(Date.now() - secsElapsed * 1000).toISOString(),
+    outcomes,
+  };
+  _devMock = mock;
+  renderActive(mock);
+  devLog('renderActive: "' + title + '" [' + status + '] ' + outcomes.length + ' outcomes');
+}
+
+function devLoadCurrent() {
+  if (!_activePrediction) { devLog('No active prediction'); return; }
+  const p = _activePrediction;
+  document.getElementById('dev-pred-status').value = p.status || 'ACTIVE';
+  document.getElementById('dev-pred-title').value = p.title || '';
+  document.getElementById('dev-pred-window').value = p.prediction_window || 120;
+  const list = document.getElementById('dev-oc-list');
+  const needed = Math.max(2, (p.outcomes || []).length);
+  while (list.querySelectorAll('.dev-oc-row').length < needed)
+    list.appendChild(createDevOcRow(list.querySelectorAll('.dev-oc-row').length + 1));
+  while (list.querySelectorAll('.dev-oc-row').length > needed)
+    list.lastElementChild.remove();
+  devUpdateOcRows();
+  list.querySelectorAll('.dev-oc-row').forEach((row, i) => {
+    const o = (p.outcomes || [])[i];
+    const tEl = row.querySelector('.dev-inp-title');
+    const uEl = row.querySelector('.dev-inp-sm');
+    const pEl = row.querySelector('.dev-inp-md');
+    if (tEl) tEl.value = o ? o.title || '' : '';
+    if (uEl) uEl.value = o ? o.users || 0 : 0;
+    if (pEl) pEl.value = o ? o.channel_points || 0 : 0;
+  });
+  devLog('Loaded: "' + p.title + '" [' + p.status + ']');
+}
+
+function devClearPrediction() {
+  _devMock = null;
+  renderActive(null);
+  devLog('renderActive(null)');
+}
+
+function devApplyStream() {
+  const live = document.getElementById('dev-stream-live').checked;
+  const viewers = parseInt(document.getElementById('dev-stream-viewers').value) || 0;
+  _streamData = { Live: live, ViewerCount: viewers };
+  updateStreamBadge();
+  devLog('stream: ' + (live ? 'LIVE ' + viewers + ' viewers' : 'OFFLINE'));
+}
+
+// --- Delegated click listener for prediction outcomes ---
+document.getElementById('pred-outcomes').addEventListener('click', function(e) {
+  const card = e.target.closest('.oc-clickable');
+  if (!card) return;
+  confirmResolve(card.dataset.predId, card.dataset.outcomeId, card.dataset.outcomeTitle);
+});
 
 // --- Duration clamping ---
 document.getElementById('f-dur').addEventListener('change', function() {
@@ -716,3 +908,7 @@ document.getElementById('f-dur').addEventListener('change', function() {
 // --- Start ---
 setLang(localStorage.getItem('lang') || 'ru');
 init();
+initDevTrigger();
+if (window.runtime && window.runtime.EventsOnMultiple) {
+  window.runtime.EventsOnMultiple('window:close-requested', confirmQuit, -1);
+}
