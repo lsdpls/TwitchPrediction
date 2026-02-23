@@ -16,7 +16,10 @@
 1. [dev.twitch.tv/console](https://dev.twitch.tv/console) → **Applications** → **Register Your Application**
 2. Заполнить:
    - **Name**: любое (например `TwitchPredict`)
-   - **OAuth Redirect URLs**: `http://localhost:8080/auth/callback`
+   - **OAuth Redirect URLs** (добавить все три — приложение автоматически выберет свободный порт):
+     - `http://localhost:17384/auth/callback`
+     - `http://localhost:27384/auth/callback`
+     - `http://localhost:37384/auth/callback`
    - **Category**: Other
 3. Сохранить **Client ID** и сгенерировать **Client Secret**
 
@@ -66,7 +69,7 @@ make dev
 Форма внизу окна. Заполнить вопрос, длительность, варианты и нажать **Запустить**. Либо **Сохранить шаблон** для повторного использования.
 
 ### Управление активной ставкой
-Карточка активной ставки появляется автоматически (опрос каждые 5 секунд):
+Карточка активной ставки появляется автоматически через EventSub (real-time):
 - **Стоп-приём** — прекратить приём ставок, итог ещё не подведён
 - **Клик по варианту** — завершить ставку с подтверждением, поинты распределяются
 - **Отменить** — отменить ставку с подтверждением, все поинты возвращаются
@@ -107,10 +110,12 @@ TwitchPredict/
 ├── internal/
 │   ├── auth/
 │   │   └── auth.go       # Хранение OAuth-токенов в .tokens.json
+│   ├── eventsub/
+│   │   └── client.go     # EventSub WebSocket клиент (real-time события)
 │   ├── twitch/
 │   │   └── client.go     # Обёртка над Twitch Helix API (helix SDK)
 │   └── server/
-│       └── server.go     # HTTP-роуты, шаблоны, валидация, OAuth-колбэк
+│       └── server.go     # Wails-биндинги, шаблоны, валидация, OAuth-колбэк
 └── build/
     ├── appicon.png
     ├── darwin/            # macOS-конфигурация (Info.plist)
@@ -123,8 +128,9 @@ TwitchPredict/
 Файл `config.yaml` рядом с бинарником. Если файла нет — используются дефолты.
 
 ```yaml
-port: 8080                                      # Порт для OAuth-колбэка
-redirect_uri: "http://localhost:8080/auth/callback"
+# Порты для OAuth-колбэка (приложение пробует по порядку, берёт первый свободный).
+# Каждый порт должен быть зарегистрирован в Twitch dev console.
+oauth_ports: [17384, 27384, 37384]
 ```
 
 ## Makefile
@@ -135,6 +141,8 @@ redirect_uri: "http://localhost:8080/auth/callback"
 | `make build-win` | Собрать `.exe` для Windows x64 |
 | `make build-win-arm` | Собрать `.exe` для Windows ARM64 |
 | `make dev` | Запустить в режиме разработки с live-reload |
+| `make test` | Запустить тесты с race detector |
+| `make test-fuzz` | Запустить fuzz-тесты (30 сек на пакет) |
 | `make clean` | Удалить `build/bin/` |
 
 ## Twitch API

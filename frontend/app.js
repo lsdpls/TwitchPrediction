@@ -1,4 +1,4 @@
-// --- Translations ---
+// --- i18n: translation dictionaries for RU, UA, EN ---
 const LANGS = {
   ru: {
     loading: 'загрузка...', not_authorized: 'не авторизован',
@@ -31,7 +31,7 @@ const LANGS = {
     quit_confirm: 'Выйти из приложения?',
     yes: 'Да', no: 'Нет', dur_min: 'мин', dur_sec: 'сек', delete_title: 'Удалить',
     persons: 'чел', modal_ok: 'Подтвердить', modal_cancel: 'Отмена',
-    // Server error codes
+    // Server error code translations
     err_question_empty: 'Нужен вопрос для ставки',
     err_question_long: 'Вопрос слишком длинный (макс. 45 символов)',
     err_min_outcomes: 'Нужно минимум 2 варианта',
@@ -137,6 +137,7 @@ const LANGS = {
 
 let currentLang = 'ru';
 
+// Returns the translated string for a key, with optional {param} interpolation.
 function t(key, params) {
   let str = (LANGS[currentLang] && LANGS[currentLang][key]) || LANGS.ru[key] || key;
   if (params) {
@@ -147,6 +148,7 @@ function t(key, params) {
   return str;
 }
 
+// Converts server error codes like "err:question_long" to localized messages.
 function translateError(msg) {
   if (typeof msg === 'string' && msg.startsWith('err:')) {
     return t(msg.replace(':', '_'));
@@ -154,6 +156,7 @@ function translateError(msg) {
   return msg;
 }
 
+// Switches the active language and re-renders all i18n elements.
 function setLang(lang) {
   if (!LANGS[lang]) lang = 'ru';
   currentLang = lang;
@@ -163,6 +166,7 @@ function setLang(lang) {
   applyLang();
 }
 
+// Applies translations to all elements with data-i18n, data-i18n-placeholder, data-i18n-title.
 function applyLang() {
   document.querySelectorAll('[data-i18n]').forEach(el => {
     el.textContent = t(el.dataset.i18n);
@@ -182,7 +186,7 @@ function applyLang() {
   }
 }
 
-// --- State ---
+// --- Global state ---
 let _templateCache = [];
 let _activePrediction = null;
 let _streamData = null;
@@ -191,10 +195,10 @@ let _devMode = false;
 let _devMock = null;
 let _authExpired = false;
 
-// --- Init ---
+// Checks auth status on load and shows the appropriate screen.
 async function init() {
   try {
-    const status = await fetch('/api/status').then(r => r.json());
+    const status = await window.go.server.Server.GetStatus();
     if (status.authenticated) {
       showMainUI(status.login);
     } else {
@@ -205,6 +209,7 @@ async function init() {
   }
 }
 
+// Displays the login screen and hides the main UI.
 function showAuthScreen() {
   document.getElementById('auth-screen').style.display = '';
   document.getElementById('main-ui').style.display = 'none';
@@ -212,6 +217,7 @@ function showAuthScreen() {
   if (hdr) hdr.textContent = t('not_authorized');
 }
 
+// Called once on 401 — shows toast and switches to login screen.
 function handleAuthExpired() {
   if (_authExpired) return;
   _authExpired = true;
@@ -221,6 +227,7 @@ function handleAuthExpired() {
 
 const LOGOUT_SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>';
 
+// Builds the authenticated header (user pill, logout, stream badge), loads data, registers events.
 function showMainUI(login) {
   document.getElementById('auth-screen').style.display = 'none';
   document.getElementById('main-ui').style.display = '';
@@ -244,7 +251,10 @@ function showMainUI(login) {
   logoutBtn.innerHTML = LOGOUT_SVG;
   logoutBtn.setAttribute('data-i18n-title', 'logout_title');
   logoutBtn.title = t('logout_title');
-  logoutBtn.onclick = () => { fetch('/auth/logout', {method: 'POST'}).then(() => location.reload()); };
+  logoutBtn.onclick = async () => {
+    try { await window.go.server.Server.Logout(); } catch (_) {}
+    location.reload();
+  };
   userRow.appendChild(logoutBtn);
 
   const streamBadge = document.createElement('span');
@@ -258,41 +268,44 @@ function showMainUI(login) {
   _uiReady = true;
 
   addOc(t('yes')); addOc(t('no'));
-  pollPrediction();
-  pollStream();
+
+  // One-time data loads
+  loadActivePrediction();
+  loadStreamStatus();
   loadTemplates();
-  setInterval(pollPrediction, 5000);
-  setInterval(pollStream, 15000);
+  registerEventListeners();
 }
 
-function startAuth() {
-  fetch('/auth/start', { method: 'POST' })
-    .then(r => r.json())
-    .then(data => {
-      if (data.error) { toast(t('auth_error') + translateError(data.error)); return; }
-      if (data.url) pollAuthDone();
-    })
-    .catch(e => toast(t('auth_error') + e.message));
+// Registers EventSub-driven event listeners from the Go backend.
+function registerEventListeners() {
+  window.runtime.EventsOn('prediction:update', (pred) => {
+    if (pred && (pred.status === 'RESOLVED' || pred.status === 'CANCELED')) {
+      _activePrediction = null;
+      renderActive(null);
+      return;
+    }
+    _activePrediction = pred;
+    renderActive(pred);
+  });
+
+  window.runtime.EventsOn('stream:update', (data) => {
+    _streamData = data;
+    updateStreamBadge();
+  });
+
+  window.runtime.EventsOn('auth:expired', handleAuthExpired);
 }
 
-let _authPollInterval = null;
-function pollAuthDone() {
-  if (_authPollInterval) clearInterval(_authPollInterval);
-  let attempts = 0;
-  _authPollInterval = setInterval(async () => {
-    if (++attempts > 150) { clearInterval(_authPollInterval); _authPollInterval = null; return; }
-    try {
-      const status = await fetch('/api/status').then(r => r.json());
-      if (status.authenticated) {
-        clearInterval(_authPollInterval);
-        _authPollInterval = null;
-        location.reload();
-      }
-    } catch (_) {}
-  }, 2000);
+// Initiates OAuth flow via Wails binding.
+async function startAuth() {
+  try {
+    await window.go.server.Server.StartAuth();
+  } catch (e) {
+    toast(t('auth_error') + translateError(String(e)));
+  }
 }
 
-// --- Toast ---
+// Shows a temporary notification (type: 'err' or 'ok'), auto-hides after 3.5s.
 let _toastTimer;
 function toast(msg, type) {
   type = type || 'err';
@@ -303,7 +316,7 @@ function toast(msg, type) {
   _toastTimer = setTimeout(() => { el.className = ''; }, 3500);
 }
 
-// --- Confirm modal (confirm() doesn't work in Wails WebView) ---
+// Custom confirm dialog (native confirm() doesn't work in Wails WebView).
 function showConfirm(msg, onOk) {
   const overlay = document.getElementById('modal-overlay');
   const msgEl = document.getElementById('modal-msg');
@@ -317,13 +330,15 @@ function showConfirm(msg, onOk) {
   overlay.onclick = (e) => { if (e.target === overlay) close(); };
 }
 
-// --- Outcome inputs ---
+// --- Outcome inputs (dynamic form rows, max 10) ---
 let _nextOcId = 0;
 
+// Returns the number of outcome input rows currently in the form.
 function ocCount() {
   return document.querySelectorAll('#oc-list .oc-input-row').length;
 }
 
+// Updates placeholders and delete-button titles after rows are added/removed.
 function reindexOutcomes() {
   document.querySelectorAll('#oc-list .oc-input-row').forEach((row, i) => {
     const inp = row.querySelector('input');
@@ -333,6 +348,7 @@ function reindexOutcomes() {
   });
 }
 
+// Shows/hides the "add outcome" button and displays remaining count hint.
 function updateOcControls() {
   const n = ocCount();
   const btn = document.getElementById('btn-add-oc');
@@ -345,6 +361,7 @@ function updateOcControls() {
   }
 }
 
+// Appends a new outcome input row with an optional default value.
 function addOc(val) {
   if (ocCount() >= 10) return;
   _nextOcId++;
@@ -359,6 +376,7 @@ function addOc(val) {
   updateOcControls();
 }
 
+// Removes an outcome row by ID (minimum 2 rows enforced).
 function removeOc(id) {
   if (ocCount() <= 2) { toast(t('min_2_outcomes')); return; }
   document.getElementById('row-' + id).remove();
@@ -366,23 +384,24 @@ function removeOc(id) {
   updateOcControls();
 }
 
+// Collects non-empty trimmed values from all outcome inputs.
 function getOcValues() {
   return [...document.querySelectorAll('#oc-list input')].map(i => i.value.trim()).filter(Boolean);
 }
 
-// --- Save row toggle ---
+// Toggles the "save as template" input row visibility.
 function toggleSaveRow() {
   const r = document.getElementById('save-row');
   r.classList.toggle('show');
   if (r.classList.contains('show')) document.getElementById('f-tmpl-name').focus();
 }
 
-// --- Stream badge ---
+// Updates the header badge to show LIVE + viewer count or "offline".
 function updateStreamBadge() {
   const b = document.getElementById('stream-badge');
   if (!b) return;
-  if (_streamData && _streamData.Live) {
-    b.innerHTML = '<b class="live-label">LIVE</b> ' + (_streamData.ViewerCount || 0).toLocaleString(currentLang);
+  if (_streamData && (_streamData.Live || _streamData.live)) {
+    b.innerHTML = '<b class="live-label">LIVE</b>';
     b.className = 'pill pill-live';
   } else {
     b.textContent = t('offline');
@@ -390,28 +409,32 @@ function updateStreamBadge() {
   }
 }
 
-async function pollStream() {
-  if (_devMode) return;
+// Fetches stream status once via Wails binding.
+async function loadStreamStatus() {
   try {
-    const r = await fetch('/stream/status');
-    if (r.status === 401) { handleAuthExpired(); return; }
-    _streamData = r.ok ? await r.json() : null;
+    _streamData = await window.go.server.Server.GetStreamStatus();
     updateStreamBadge();
-  } catch (_) {}
+  } catch (e) {
+    if (isAuthError(e)) { handleAuthExpired(); return; }
+  }
 }
 
 // --- Templates ---
+
+// Formats seconds as "X min Y sec" using current language.
 function fmtDur(sec) {
   const m = Math.floor(sec / 60), s = sec % 60;
   return s ? m + ' ' + t('dur_min') + ' ' + s + ' ' + t('dur_sec') : m + ' ' + t('dur_min');
 }
+// Escapes HTML special characters to prevent XSS in innerHTML.
 function esc(s) {
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
+// Fetches templates from the server and renders the grid.
 async function loadTemplates() {
   try {
-    const list = await fetch('/templates').then(r => r.json());
+    const list = await window.go.server.Server.GetTemplates();
     _templateCache = list || [];
     renderTemplates(_templateCache);
   } catch (_) {
@@ -419,6 +442,7 @@ async function loadTemplates() {
   }
 }
 
+// Renders template cards into the grid. Disables "Run" buttons when a prediction is active.
 function renderTemplates(list) {
   const g = document.getElementById('tmpl-grid');
   if (!list || !list.length) {
@@ -443,6 +467,7 @@ function renderTemplates(list) {
   }).join('');
 }
 
+// Saves the current form as a named template and refreshes the grid.
 async function saveTemplate() {
   const name = document.getElementById('f-tmpl-name').value.trim();
   const title = document.getElementById('f-title').value.trim();
@@ -452,28 +477,31 @@ async function saveTemplate() {
   if (!title) { toast(t('enter_question')); return; }
   if (outcomes.length < 2) { toast(t('need_2_outcomes')); return; }
   try {
-    await post('/templates/save', { name, title, outcomes, duration_seconds: dur });
+    await window.go.server.Server.SaveTemplate(name, title, outcomes, dur);
     toast(t('template_saved') + ': ' + name, 'ok');
     document.getElementById('f-tmpl-name').value = '';
     document.getElementById('save-row').classList.remove('show');
     loadTemplates();
-  } catch (e) { toast(t('error_prefix') + e.message); }
+  } catch (e) { toast(t('error_prefix') + translateError(String(e))); }
 }
 
+// Deletes a template by index after confirmation.
 function deleteTmpl(index) {
   showConfirm(t('delete_confirm'), async () => {
     try {
-      await post('/templates/delete', { user_index: index });
+      await window.go.server.Server.DeleteTemplate(index);
       toast(t('template_deleted'), 'ok');
       loadTemplates();
-    } catch (e) { toast(t('error_prefix') + e.message); }
+    } catch (e) { toast(t('error_prefix') + translateError(String(e))); }
   });
 }
 
-// --- Active prediction ---
+// --- Active prediction card ---
 let _predTimerInterval = null;
 let _currentPredId = null;
 
+// Renders the active prediction card (or hides it if p is null).
+// Disables launch/template buttons while a prediction is active.
 function renderActive(p) {
   const card = document.getElementById('active-card');
   const busy = !!p;
@@ -532,15 +560,16 @@ function renderActive(p) {
   equalizeOutcomes();
 }
 
+// Makes all outcome boxes the same width (based on the widest one).
 function equalizeOutcomes() {
   const items = [...document.querySelectorAll('#pred-outcomes .oc')];
   if (items.length < 2) return;
-  // flex: 0 0 max-content — grow=0 so item doesn't fill the row, basis=max-content so it's its natural size
   items.forEach(el => { el.style.flex = '0 0 max-content'; });
   const maxW = Math.max(...items.map(el => el.offsetWidth));
   items.forEach(el => { el.style.flex = ''; el.style.minWidth = maxW + 'px'; });
 }
 
+// Starts a 1s countdown timer. Hides lock button when time expires (Twitch auto-locks).
 function startPredTimer(p) {
   stopPredTimer();
   const timerEl = document.getElementById('pred-timer');
@@ -552,7 +581,6 @@ function startPredTimer(p) {
   const tick = () => {
     const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
     if (left <= 0) {
-      // Timer expired — hide timer and lock button (Twitch auto-locks)
       timerEl.textContent = '';
       timerEl.classList.remove('pred-timer-warn');
       document.getElementById('pred-lock').style.display = 'none';
@@ -573,29 +601,24 @@ function stopPredTimer() {
   if (_predTimerInterval) { clearInterval(_predTimerInterval); _predTimerInterval = null; }
 }
 
-// --- API ---
-async function post(url, body) {
-  const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-  if (r.status === 401) { handleAuthExpired(); throw new Error(t('session_expired')); }
-  const d = await r.json();
-  if (!r.ok || d.error) throw new Error(translateError(d.error || 'HTTP ' + r.status));
-  return d;
+// --- API helpers ---
+
+// Checks if an error string indicates an authentication failure.
+function isAuthError(e) {
+  return String(e).includes('err:not_authenticated');
 }
 
-async function shutdownApp() {
-  try { await fetch('/shutdown', { method: 'POST' }); } catch {}
-}
-
-async function pollPrediction() {
-  if (_devMode) return;
+// Fetches the active prediction once via Wails binding.
+async function loadActivePrediction() {
   try {
-    const r = await fetch('/predictions/active');
-    if (r.status === 401) { handleAuthExpired(); return; }
-    _activePrediction = r.ok ? await r.json() : null;
+    _activePrediction = await window.go.server.Server.GetActivePrediction();
     renderActive(_activePrediction);
-  } catch (_) {}
+  } catch (e) {
+    if (isAuthError(e)) { handleAuthExpired(); return; }
+  }
 }
 
+// Creates a prediction from the custom form fields.
 async function launchCustom() {
   const title = document.getElementById('f-title').value.trim();
   const outcomes = getOcValues();
@@ -603,39 +626,55 @@ async function launchCustom() {
   if (!title) { toast(t('enter_question')); return; }
   if (outcomes.length < 2) { toast(t('need_2_outcomes')); return; }
   try {
-    _activePrediction = await post('/predictions/launch', { title, outcomes, duration_seconds: dur });
+    _activePrediction = await window.go.server.Server.LaunchPrediction(title, outcomes, dur);
     renderActive(_activePrediction);
     toast(t('prediction_launched'), 'ok');
-  } catch (e) { toast(t('launch_error') + e.message); }
+  } catch (e) {
+    if (isAuthError(e)) { handleAuthExpired(); return; }
+    toast(t('launch_error') + translateError(String(e)));
+  }
 }
 
+// Launches a prediction from a saved template by index.
 async function startTmpl(index) {
   try {
-    _activePrediction = await post('/predictions/start', { index });
+    _activePrediction = await window.go.server.Server.StartTemplate(index);
     renderActive(_activePrediction);
     toast(t('prediction_launched'), 'ok');
-  } catch (e) { toast(t('error_prefix') + e.message); }
+  } catch (e) {
+    if (isAuthError(e)) { handleAuthExpired(); return; }
+    toast(t('error_prefix') + translateError(String(e)));
+  }
 }
 
+// Locks a prediction (stops accepting bets).
 async function lockPred(id) {
   if (_devMode) {
-    if (_devMock) {
-      _devMock = Object.assign({}, _devMock, { status: 'LOCKED' });
-      renderActive(_devMock);
+    const pred = _devMock || _activePrediction;
+    if (pred) {
+      const updated = Object.assign({}, pred, { status: 'LOCKED' });
+      if (_devMock) _devMock = updated;
+      else _activePrediction = updated;
+      renderActive(updated);
     }
     devLog('dev: lock → LOCKED');
     return;
   }
   try {
-    _activePrediction = await post('/predictions/lock', { id });
+    _activePrediction = await window.go.server.Server.LockPrediction(id);
     renderActive(_activePrediction);
-  } catch (e) { toast(t('error_prefix') + e.message); }
+  } catch (e) {
+    if (isAuthError(e)) { handleAuthExpired(); return; }
+    toast(t('error_prefix') + translateError(String(e)));
+  }
 }
 
+// Shows a confirmation dialog before resolving a prediction with the chosen outcome.
 function confirmResolve(id, outcome_id, title) {
   if (_devMode) {
     showConfirm(t('resolve_confirm', { title }), () => {
       _devMock = null;
+      _activePrediction = null;
       renderActive(null);
       devLog('dev: resolve "' + title + '" → cleared');
     });
@@ -644,42 +683,48 @@ function confirmResolve(id, outcome_id, title) {
   showConfirm(t('resolve_confirm', { title }), () => resolvePred(id, outcome_id));
 }
 
+// Resolves a prediction with the winning outcome and clears the active card.
 async function resolvePred(id, outcome_id) {
   try {
-    await post('/predictions/resolve', { id, outcome_id });
+    await window.go.server.Server.ResolvePrediction(id, outcome_id);
     _activePrediction = null;
     renderActive(null);
     toast(t('prediction_resolved'), 'ok');
-  } catch (e) { toast(t('error_prefix') + e.message); }
+  } catch (e) {
+    if (isAuthError(e)) { handleAuthExpired(); return; }
+    toast(t('error_prefix') + translateError(String(e)));
+  }
 }
 
+// Cancels a prediction (refunds all points) after confirmation.
 function cancelPred(id) {
   if (_devMode) {
     showConfirm(t('cancel_confirm'), () => {
-      devClearPrediction();
+      _devMock = null;
+      _activePrediction = null;
+      renderActive(null);
       devLog('dev: cancel → cleared');
     });
     return;
   }
   showConfirm(t('cancel_confirm'), async () => {
     try {
-      await post('/predictions/cancel', { id });
+      await window.go.server.Server.CancelPrediction(id);
       _activePrediction = null;
       renderActive(null);
       toast(t('prediction_cancelled'), 'ok');
-    } catch (e) { toast(t('error_prefix') + e.message); }
+    } catch (e) {
+      if (isAuthError(e)) { handleAuthExpired(); return; }
+      toast(t('error_prefix') + translateError(String(e)));
+    }
   });
 }
 
-// --- Quit confirmation ---
-function confirmQuit() {
-  showConfirm(t('quit_confirm'), shutdownApp);
-}
-
-// --- Dev mode ---
+// --- Dev mode (triple-click header to toggle, pauses EventSub rendering, allows mock data) ---
 let _devClickCount = 0;
 let _devClickTimer = null;
 
+// Registers a triple-click listener on the header title to toggle dev mode.
 function initDevTrigger() {
   const h1 = document.querySelector('header h1');
   if (!h1) return;
@@ -695,6 +740,7 @@ function initDevTrigger() {
   });
 }
 
+// Toggles dev mode on/off: connects mock EventSub on localhost:8084, or resumes real one.
 function toggleDevMode() {
   _devMode = !_devMode;
   if (_devMode) {
@@ -704,16 +750,21 @@ function toggleDevMode() {
       document.querySelector('main').appendChild(panel);
     }
     panel.style.display = '';
-    devLog('Dev mode ON — polling paused');
+    window.go.server.Server.ToggleDevEventSub(true).then(() => {
+      devLog('Mock EventSub connected (localhost:8084)');
+      devLog('Trigger: twitch-cli event trigger <event> -T websocket');
+    }).catch(e => devLog('mock connect error: ' + e));
   } else {
     _devMock = null;
     const panel = document.getElementById('dev-panel');
     if (panel) panel.style.display = 'none';
-    pollPrediction();
-    pollStream();
+    window.go.server.Server.ToggleDevEventSub(false).catch(() => {});
+    loadActivePrediction();
+    loadStreamStatus();
   }
 }
 
+// Appends a timestamped message to the dev panel log.
 function devLog(msg) {
   const log = document.getElementById('dev-log');
   if (!log) return;
@@ -725,6 +776,7 @@ function devLog(msg) {
   log.scrollTop = log.scrollHeight;
 }
 
+// Creates a dev panel outcome row with title, users, points inputs.
 function createDevOcRow(num) {
   const row = document.createElement('div');
   row.className = 'dev-oc-row';
@@ -767,13 +819,14 @@ function devUpdateOcRows(listEl) {
   if (addBtn) addBtn.disabled = rows.length >= 10;
 }
 
+// Builds the dev panel DOM with mock prediction controls, mock stream toggle, and log.
 function createDevPanel() {
   const panel = document.createElement('div');
   panel.id = 'dev-panel';
   panel.className = 'dev-panel';
   panel.innerHTML =
     '<div class="dev-hdr">' +
-      '<span class="dev-title">⚙ DEV MODE — polling paused</span>' +
+      '<span class="dev-title">⚙ DEV MODE — mock EventSub</span>' +
       '<button class="dev-btn dev-btn-exit" onclick="toggleDevMode()">✕ exit dev</button>' +
     '</div>' +
     '<div class="dev-cols">' +
@@ -803,7 +856,6 @@ function createDevPanel() {
         '<div class="dev-section-title" style="margin-top:12px">Mock stream</div>' +
         '<div class="dev-row">' +
           '<label class="dev-check-label"><input id="dev-stream-live" type="checkbox"> Live</label>' +
-          '<input id="dev-stream-viewers" class="dev-inp dev-inp-sm" type="number" value="0" placeholder="viewers">' +
           '<button class="dev-btn" onclick="devApplyStream()">Apply</button>' +
         '</div>' +
       '</div>' +
@@ -822,6 +874,7 @@ function createDevPanel() {
   return panel;
 }
 
+// Builds a mock prediction object from dev panel inputs and renders it.
 function devRenderPrediction() {
   const status = document.getElementById('dev-pred-status').value;
   const title = document.getElementById('dev-pred-title').value || 'Mock Prediction';
@@ -852,6 +905,7 @@ function devRenderPrediction() {
   devLog('renderActive: "' + title + '" [' + status + '] ' + outcomes.length + ' outcomes');
 }
 
+// Populates dev panel inputs from the current active prediction.
 function devLoadCurrent() {
   if (!_activePrediction) { devLog('No active prediction'); return; }
   const p = _activePrediction;
@@ -883,32 +937,32 @@ function devClearPrediction() {
   devLog('renderActive(null)');
 }
 
+// Applies mock stream status from dev panel inputs.
 function devApplyStream() {
   const live = document.getElementById('dev-stream-live').checked;
-  const viewers = parseInt(document.getElementById('dev-stream-viewers').value) || 0;
-  _streamData = { Live: live, ViewerCount: viewers };
+  _streamData = { Live: live };
   updateStreamBadge();
-  devLog('stream: ' + (live ? 'LIVE ' + viewers + ' viewers' : 'OFFLINE'));
+  devLog('stream: ' + (live ? 'LIVE' : 'OFFLINE'));
 }
 
-// --- Delegated click listener for prediction outcomes ---
+// Delegated click: clicking an outcome box triggers resolve confirmation.
 document.getElementById('pred-outcomes').addEventListener('click', function(e) {
   const card = e.target.closest('.oc-clickable');
   if (!card) return;
   confirmResolve(card.dataset.predId, card.dataset.outcomeId, card.dataset.outcomeTitle);
 });
 
-// --- Duration clamping ---
+// Clamps duration input to 1–30 minutes on change.
 document.getElementById('f-dur').addEventListener('change', function() {
   let v = parseInt(this.value);
   if (isNaN(v) || v < 1) this.value = 1;
   else if (v > 30) this.value = 30;
 });
 
-// --- Start ---
+// --- Bootstrap ---
 setLang(localStorage.getItem('lang') || 'ru');
 init();
 initDevTrigger();
-if (window.runtime && window.runtime.EventsOnMultiple) {
-  window.runtime.EventsOnMultiple('window:close-requested', confirmQuit, -1);
+if (window.runtime) {
+  window.runtime.EventsOn('auth:complete', () => { location.reload(); });
 }

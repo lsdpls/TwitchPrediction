@@ -1,11 +1,19 @@
 package twitch
 
 import (
+	"errors"
 	"fmt"
+	"log/slog"
+	"net/http"
 	"sync"
 
 	"github.com/lsdpls/TwitchPrediction/internal/auth"
 	helix "github.com/nicklaw5/helix/v2"
+)
+
+const (
+	statusActive = "ACTIVE"
+	statusLocked = "LOCKED"
 )
 
 // APIError represents an HTTP error returned by the Twitch API.
@@ -22,6 +30,7 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("%s: HTTP %d", e.Op, e.StatusCode)
 }
 
+// Client wraps the helix SDK and caches broadcaster identity.
 type Client struct {
 	mu               sync.RWMutex
 	helix            *helix.Client
@@ -30,11 +39,13 @@ type Client struct {
 	onTokens         func(tokens *auth.Tokens)
 }
 
-func NewClient(clientID, clientSecret, redirectURI string) (*Client, error) {
+// NewClient creates a Twitch API client and registers a token-refresh callback
+// so that refreshed tokens are automatically persisted.
+// The redirect URI is not set here — call SetRedirectURI before each OAuth flow.
+func NewClient(clientID, clientSecret string) (*Client, error) {
 	h, err := helix.NewClient(&helix.Options{
 		ClientID:     clientID,
 		ClientSecret: clientSecret,
-		RedirectURI:  redirectURI,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create helix client: %w", err)
@@ -54,28 +65,32 @@ func NewClient(clientID, clientSecret, redirectURI string) (*Client, error) {
 	return c, nil
 }
 
-// SetTokens configures the client with stored OAuth tokens.
+// SetTokens configures the client with stored OAuth tokens and enables
+// automatic persistence on token refresh.
 func (c *Client) SetTokens(tokens *auth.Tokens) {
 	c.helix.SetUserAccessToken(tokens.AccessToken)
 	c.helix.SetRefreshToken(tokens.RefreshToken)
 	c.mu.Lock()
 	c.onTokens = func(t *auth.Tokens) {
-		_ = auth.SaveTokens(t)
+		if err := auth.SaveTokens(t); err != nil {
+			slog.Warn("persist refreshed tokens", "error", err)
+		}
 	}
 	c.mu.Unlock()
 }
 
-// FetchBroadcasterInfo fetches and caches the broadcaster ID and login from Twitch.
+// FetchBroadcasterInfo calls GET /helix/users (no params = authenticated user)
+// and caches the broadcaster's ID and login.
 func (c *Client) FetchBroadcasterInfo() error {
 	resp, err := c.helix.GetUsers(&helix.UsersParams{})
 	if err != nil {
 		return fmt.Errorf("fetch broadcaster info: %w", err)
 	}
-	if resp.StatusCode != 200 {
+	if resp.StatusCode != http.StatusOK {
 		return &APIError{Op: "fetch broadcaster info", StatusCode: resp.StatusCode, Msg: resp.ErrorMessage}
 	}
 	if len(resp.Data.Users) == 0 {
-		return fmt.Errorf("fetch broadcaster info: empty response")
+		return errors.New("fetch broadcaster info: empty response")
 	}
 	user := resp.Data.Users[0]
 	c.mu.Lock()
@@ -85,14 +100,14 @@ func (c *Client) FetchBroadcasterInfo() error {
 	return nil
 }
 
-// BroadcasterLogin returns the cached broadcaster login name (empty if not yet fetched).
+// BroadcasterLogin returns the cached login name, or "" if not yet fetched.
 func (c *Client) BroadcasterLogin() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.broadcasterLogin
 }
 
-// Reset clears all session state (tokens + broadcaster info).
+// Reset clears tokens and cached broadcaster info (used on logout or 401).
 func (c *Client) Reset() {
 	c.helix.SetUserAccessToken("")
 	c.helix.SetRefreshToken("")
@@ -103,7 +118,12 @@ func (c *Client) Reset() {
 	c.mu.Unlock()
 }
 
-// AuthorizationURL returns the Twitch OAuth URL the user must visit.
+// SetRedirectURI updates the OAuth redirect URI (used for port fallback).
+func (c *Client) SetRedirectURI(uri string) {
+	c.helix.SetRedirectURI(uri)
+}
+
+// AuthorizationURL builds the Twitch OAuth URL with the required scope.
 func (c *Client) AuthorizationURL(state string) string {
 	return c.helix.GetAuthorizationURL(&helix.AuthorizationURLParams{
 		ResponseType: "code",
@@ -112,13 +132,14 @@ func (c *Client) AuthorizationURL(state string) string {
 	})
 }
 
-// ExchangeCode exchanges an authorization code for tokens and fetches broadcaster info.
+// ExchangeCode trades an authorization code for access/refresh tokens
+// and fetches broadcaster info in one call.
 func (c *Client) ExchangeCode(code string) (*auth.Tokens, error) {
 	resp, err := c.helix.RequestUserAccessToken(code)
 	if err != nil {
 		return nil, fmt.Errorf("exchange code: %w", err)
 	}
-	if resp.StatusCode != 200 {
+	if resp.StatusCode != http.StatusOK {
 		return nil, &APIError{Op: "exchange code", StatusCode: resp.StatusCode}
 	}
 
@@ -135,7 +156,7 @@ func (c *Client) ExchangeCode(code string) (*auth.Tokens, error) {
 	}, nil
 }
 
-// CreatePrediction starts a new prediction on the channel.
+// CreatePrediction starts a new Channel Points Prediction on the broadcaster's channel.
 func (c *Client) CreatePrediction(title string, outcomes []string, durationSecs int) (*helix.Prediction, error) {
 	choices := make([]helix.PredictionChoiceParam, len(outcomes))
 	for i, o := range outcomes {
@@ -155,17 +176,17 @@ func (c *Client) CreatePrediction(title string, outcomes []string, durationSecs 
 	if err != nil {
 		return nil, fmt.Errorf("create prediction: %w", err)
 	}
-	if resp.StatusCode != 200 {
+	if resp.StatusCode != http.StatusOK {
 		return nil, &APIError{Op: "create prediction", StatusCode: resp.StatusCode, Msg: resp.ErrorMessage}
 	}
 	if len(resp.Data.Predictions) == 0 {
-		return nil, fmt.Errorf("create prediction: empty response")
+		return nil, errors.New("create prediction: empty response")
 	}
 	p := resp.Data.Predictions[0]
 	return &p, nil
 }
 
-// GetActivePrediction returns the currently ACTIVE or LOCKED prediction, or nil if none.
+// GetActivePrediction returns the most recent ACTIVE or LOCKED prediction, or nil if none exists.
 func (c *Client) GetActivePrediction() (*helix.Prediction, error) {
 	c.mu.RLock()
 	id := c.broadcasterID
@@ -178,40 +199,89 @@ func (c *Client) GetActivePrediction() (*helix.Prediction, error) {
 	if err != nil {
 		return nil, fmt.Errorf("get predictions: %w", err)
 	}
-	if resp.StatusCode != 200 {
+	if resp.StatusCode != http.StatusOK {
 		return nil, &APIError{Op: "get predictions", StatusCode: resp.StatusCode, Msg: resp.ErrorMessage}
 	}
-	for _, p := range resp.Data.Predictions {
-		if p.Status == "ACTIVE" || p.Status == "LOCKED" {
-			return &p, nil
+	for i := range resp.Data.Predictions {
+		if resp.Data.Predictions[i].Status == statusActive || resp.Data.Predictions[i].Status == statusLocked {
+			return &resp.Data.Predictions[i], nil
 		}
 	}
-	return nil, nil
+	return nil, nil //nolint:nilnil // nil means no active prediction found
 }
 
-// LockPrediction stops accepting new bets but does not resolve it.
+// LockPrediction stops accepting new bets without resolving.
 func (c *Client) LockPrediction(predictionID string) (*helix.Prediction, error) {
 	return c.endPrediction(predictionID, "LOCKED", "")
 }
 
-// ResolvePrediction declares the winning outcome.
+// ResolvePrediction declares the winning outcome and distributes points.
 func (c *Client) ResolvePrediction(predictionID, winningOutcomeID string) (*helix.Prediction, error) {
 	return c.endPrediction(predictionID, "RESOLVED", winningOutcomeID)
 }
 
-// CancelPrediction cancels and refunds all channel points.
+// CancelPrediction cancels the prediction and refunds all channel points.
 func (c *Client) CancelPrediction(predictionID string) (*helix.Prediction, error) {
 	return c.endPrediction(predictionID, "CANCELED", "")
 }
 
-type StreamStatus struct {
-	Live        bool
-	Title       string
-	ViewerCount int
-	GameName    string
+// BroadcasterID returns the cached broadcaster ID for EventSub subscriptions.
+func (c *Client) BroadcasterID() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.broadcasterID
 }
 
-// GetStreamStatus returns whether the broadcaster is currently live.
+// SubscribeAll creates all EventSub subscriptions for the given WebSocket session.
+func (c *Client) SubscribeAll(sessionID string) error {
+	subs := []struct {
+		subType string
+		version string
+	}{
+		{helix.EventSubTypeChannelPredictionBegin, "1"},
+		{helix.EventSubTypeChannelPredictionProgress, "1"},
+		{helix.EventSubTypeChannelPredictionLock, "1"},
+		{helix.EventSubTypeChannelPredictionEnd, "1"},
+		{helix.EventSubTypeStreamOnline, "1"},
+		{helix.EventSubTypeStreamOffline, "1"},
+	}
+
+	c.mu.RLock()
+	bid := c.broadcasterID
+	c.mu.RUnlock()
+
+	for _, s := range subs {
+		resp, err := c.helix.CreateEventSubSubscription(&helix.EventSubSubscription{
+			Type:    s.subType,
+			Version: s.version,
+			Condition: helix.EventSubCondition{
+				BroadcasterUserID: bid,
+			},
+			Transport: helix.EventSubTransport{
+				Method:    "websocket",
+				SessionID: sessionID,
+			},
+		})
+		if err != nil {
+			return fmt.Errorf("subscribe %s: %w", s.subType, err)
+		}
+		if resp.StatusCode != http.StatusAccepted {
+			return &APIError{
+				Op:         "subscribe " + s.subType,
+				StatusCode: resp.StatusCode,
+				Msg:        resp.ErrorMessage,
+			}
+		}
+	}
+	return nil
+}
+
+// StreamStatus holds live stream info for the broadcaster.
+type StreamStatus struct {
+	Live bool
+}
+
+// GetStreamStatus checks whether the broadcaster is currently live.
 func (c *Client) GetStreamStatus() (*StreamStatus, error) {
 	c.mu.RLock()
 	id := c.broadcasterID
@@ -224,21 +294,18 @@ func (c *Client) GetStreamStatus() (*StreamStatus, error) {
 	if err != nil {
 		return nil, fmt.Errorf("get streams: %w", err)
 	}
-	if resp.StatusCode != 200 {
+	if resp.StatusCode != http.StatusOK {
 		return nil, &APIError{Op: "get streams", StatusCode: resp.StatusCode, Msg: resp.ErrorMessage}
 	}
 	if len(resp.Data.Streams) == 0 {
 		return &StreamStatus{Live: false}, nil
 	}
-	s := resp.Data.Streams[0]
 	return &StreamStatus{
-		Live:        s.Type == "live",
-		Title:       s.Title,
-		ViewerCount: s.ViewerCount,
-		GameName:    s.GameName,
+		Live: resp.Data.Streams[0].Type == "live",
 	}, nil
 }
 
+// endPrediction calls PATCH /helix/predictions to lock, resolve, or cancel a prediction.
 func (c *Client) endPrediction(predictionID, status, winningOutcomeID string) (*helix.Prediction, error) {
 	c.mu.RLock()
 	id := c.broadcasterID
@@ -253,8 +320,10 @@ func (c *Client) endPrediction(predictionID, status, winningOutcomeID string) (*
 	if err != nil {
 		return nil, fmt.Errorf("end prediction (%s): %w", status, err)
 	}
-	if resp.StatusCode != 200 {
-		return nil, &APIError{Op: fmt.Sprintf("end prediction (%s)", status), StatusCode: resp.StatusCode, Msg: resp.ErrorMessage}
+	if resp.StatusCode != http.StatusOK {
+		return nil, &APIError{
+			Op: "end prediction (" + status + ")", StatusCode: resp.StatusCode, Msg: resp.ErrorMessage,
+		}
 	}
 	if len(resp.Data.Predictions) == 0 {
 		return nil, fmt.Errorf("end prediction (%s): empty response", status)
