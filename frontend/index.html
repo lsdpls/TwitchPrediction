@@ -19,14 +19,13 @@
 </div>
 <header>
   <h1>TwitchPredict</h1>
+  <select id="lang-select" class="lang-select" onchange="setLang(this.value)">
+    <option value="ru">RU</option>
+    <option value="uk">UA</option>
+    <option value="en">EN</option>
+  </select>
   <span class="pill pill-off" id="hdr-status" data-i18n="loading"></span>
-  <div class="hdr-right" id="hdr-right">
-    <select id="lang-select" class="lang-select" onchange="setLang(this.value)">
-      <option value="ru">RU</option>
-      <option value="uk">UA</option>
-      <option value="en">EN</option>
-    </select>
-  </div>
+  <div class="hdr-right" id="hdr-right"></div>
 </header>
 <main>
   <!-- Auth screen -->

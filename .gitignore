@@ -1,6 +1,8 @@
 # OAuth & Credentials
 .tokens.json
-.env
+*.env
+
+*.log
 
 build/*
 !build/appicon.png
@@ -9,3 +11,5 @@ frontend/wailsjs/
 
 .DS_Store
 .claude
+
+*_test.go

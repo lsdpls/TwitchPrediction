@@ -25,6 +25,8 @@ type Handler interface {
 	OnStreamOnline()
 	OnStreamOffline()
 	OnAuthRevoked()
+	OnDisconnect()
+	OnReconnect()
 }
 
 // Client manages a persistent WebSocket connection to Twitch EventSub.
@@ -33,10 +35,11 @@ type Client struct {
 	subscribeFn func(sessionID string) error
 	wsURL       string // override for testing; empty uses twitchEventSubURL
 
-	mu     sync.Mutex
-	conn   *websocket.Conn
-	cancel context.CancelFunc
-	done   chan struct{}
+	mu         sync.Mutex
+	conn       *websocket.Conn
+	cancel     context.CancelFunc
+	done       chan struct{}
+	hadSession bool // true after first successful session; used to detect reconnects
 }
 
 // New creates an EventSub client. subscribeFn is called with the session ID
@@ -128,6 +131,11 @@ func (c *Client) connectLoop(ctx context.Context) {
 
 		if err != nil {
 			slog.Warn("eventsub: session error", "error", err)
+		}
+
+		// Notify handler that connection was lost (only after we had a working session).
+		if connected {
+			c.handler.OnDisconnect()
 		}
 
 		slog.Info("eventsub: reconnecting", "backoff", backoff)
@@ -248,6 +256,18 @@ func (c *Client) runSession(ctx context.Context) (bool, error) {
 			}
 			subscribed = true
 		}
+
+		// Resync state: Twitch does not replay events lost during downtime.
+		// On first connect this is mostly redundant (frontend loads state on startup),
+		// but it's needed when replacing a client (e.g. dev mode toggle).
+		c.mu.Lock()
+		wasReconnect := c.hadSession
+		c.hadSession = true
+		c.mu.Unlock()
+		if wasReconnect {
+			slog.Info("eventsub: reconnected, resyncing state")
+		}
+		c.handler.OnReconnect()
 
 		reconnectURL, err := c.readLoop(ctx, conn, keepalive)
 		if err != nil {

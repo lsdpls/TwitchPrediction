@@ -12,8 +12,6 @@ import (
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
 	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
-
-	"gopkg.in/yaml.v3"
 )
 
 //go:embed frontend/*
@@ -21,16 +19,8 @@ var assets embed.FS
 
 // Injected at build time via:
 //
-//	go build -ldflags="-X main.clientID=xxx -X main.clientSecret=yyy" .
-var (
-	clientID     string
-	clientSecret string
-)
-
-// Config holds optional settings loaded from config.yaml.
-type Config struct {
-	OAuthPorts []int `yaml:"oauth_ports"`
-}
+//	go build -ldflags="-X main.clientID=xxx" .
+var clientID string
 
 func main() {
 	// Always work relative to the binary's own directory.
@@ -44,23 +34,10 @@ func main() {
 		}
 	}
 
-	var cfg Config
-	if data, err := os.ReadFile("config.yaml"); err == nil {
-		if err := yaml.Unmarshal(data, &cfg); err != nil {
-			slog.Error("invalid config.yaml", "error", err)
-			os.Exit(1)
-		}
-	}
-
-	oauthPorts := cfg.OAuthPorts
-	if len(oauthPorts) == 0 {
-		oauthPorts = server.DefaultOAuthPorts
-	}
+	initLogger()
 
 	srv, err := server.New(server.Config{
-		ClientID:     clientID,
-		ClientSecret: clientSecret,
-		OAuthPorts:   oauthPorts,
+		ClientID: clientID,
 	})
 	if err != nil {
 		slog.Error("init server", "error", err)
@@ -91,6 +68,21 @@ func main() {
 		slog.Error("wails", "error", err)
 		os.Exit(1)
 	}
+}
+
+const logFile = "twitchpredict.log"
+
+// initLogger sets up file-based logging next to the binary.
+// Falls back to default stderr logger if the file cannot be opened.
+func initLogger() {
+	f, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		slog.Warn("open log file, using stderr", "error", err)
+		return
+	}
+	slog.SetDefault(slog.New(slog.NewTextHandler(f, &slog.HandlerOptions{
+		Level: slog.LevelDebug,
+	})))
 }
 
 // isTempDir returns true if the path is inside a system temp directory.

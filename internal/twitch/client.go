@@ -39,13 +39,20 @@ type Client struct {
 	onTokens         func(tokens *auth.Tokens)
 }
 
+// DeviceCodeInfo holds device verification data returned by Twitch.
+type DeviceCodeInfo struct {
+	DeviceCode      string
+	UserCode        string
+	VerificationURI string
+	ExpiresIn       int
+	Interval        int
+}
+
 // NewClient creates a Twitch API client and registers a token-refresh callback
 // so that refreshed tokens are automatically persisted.
-// The redirect URI is not set here — call SetRedirectURI before each OAuth flow.
-func NewClient(clientID, clientSecret string) (*Client, error) {
+func NewClient(clientID string) (*Client, error) {
 	h, err := helix.NewClient(&helix.Options{
-		ClientID:     clientID,
-		ClientSecret: clientSecret,
+		ClientID: clientID,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create helix client: %w", err)
@@ -67,7 +74,10 @@ func NewClient(clientID, clientSecret string) (*Client, error) {
 
 // SetTokens configures the client with stored OAuth tokens and enables
 // automatic persistence on token refresh.
+// Both DeviceAccessToken (for canRefreshToken) and UserAccessToken (for Bearer header)
+// must be set for the helix library to work correctly with Device Code Grant.
 func (c *Client) SetTokens(tokens *auth.Tokens) {
+	c.helix.SetDeviceAccessToken(tokens.AccessToken)
 	c.helix.SetUserAccessToken(tokens.AccessToken)
 	c.helix.SetRefreshToken(tokens.RefreshToken)
 	c.mu.Lock()
@@ -109,6 +119,7 @@ func (c *Client) BroadcasterLogin() string {
 
 // Reset clears tokens and cached broadcaster info (used on logout or 401).
 func (c *Client) Reset() {
+	c.helix.SetDeviceAccessToken("")
 	c.helix.SetUserAccessToken("")
 	c.helix.SetRefreshToken("")
 	c.mu.Lock()
@@ -118,31 +129,41 @@ func (c *Client) Reset() {
 	c.mu.Unlock()
 }
 
-// SetRedirectURI updates the OAuth redirect URI (used for port fallback).
-func (c *Client) SetRedirectURI(uri string) {
-	c.helix.SetRedirectURI(uri)
-}
-
-// AuthorizationURL builds the Twitch OAuth URL with the required scope.
-func (c *Client) AuthorizationURL(state string) string {
-	return c.helix.GetAuthorizationURL(&helix.AuthorizationURLParams{
-		ResponseType: "code",
-		Scopes:       []string{"channel:manage:predictions"},
-		State:        state,
-	})
-}
-
-// ExchangeCode trades an authorization code for access/refresh tokens
-// and fetches broadcaster info in one call.
-func (c *Client) ExchangeCode(code string) (*auth.Tokens, error) {
-	resp, err := c.helix.RequestUserAccessToken(code)
+// RequestDeviceCode starts the Device Code Grant flow by requesting a user code
+// that the broadcaster enters at the Twitch verification page.
+func (c *Client) RequestDeviceCode() (*DeviceCodeInfo, error) {
+	resp, err := c.helix.RequestDeviceVerificationURI([]string{"channel:manage:predictions"})
 	if err != nil {
-		return nil, fmt.Errorf("exchange code: %w", err)
+		return nil, fmt.Errorf("request device code: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, &APIError{Op: "exchange code", StatusCode: resp.StatusCode}
+		return nil, &APIError{Op: "request device code", StatusCode: resp.StatusCode, Msg: resp.ErrorMessage}
+	}
+	return &DeviceCodeInfo{
+		DeviceCode:      resp.Data.DeviceCode,
+		UserCode:        resp.Data.UserCode,
+		VerificationURI: resp.Data.VerificationURI,
+		ExpiresIn:       resp.Data.ExpiresIn,
+		Interval:        resp.Data.Interval,
+	}, nil
+}
+
+// PollDeviceToken attempts to exchange the device code for access tokens.
+// Returns (nil, nil) if the user hasn't authorized yet (authorization pending).
+// Returns tokens on success, or a non-nil error on failure.
+func (c *Client) PollDeviceToken(deviceCode string) (*auth.Tokens, error) {
+	resp, err := c.helix.RequestDeviceAccessToken(deviceCode, []string{"channel:manage:predictions"})
+	if err != nil {
+		return nil, fmt.Errorf("poll device token: %w", err)
+	}
+	if resp.StatusCode == http.StatusBadRequest {
+		return nil, nil // authorization pending or slow_down — try again later
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, &APIError{Op: "poll device token", StatusCode: resp.StatusCode, Msg: resp.ErrorMessage}
 	}
 
+	c.helix.SetDeviceAccessToken(resp.Data.AccessToken)
 	c.helix.SetUserAccessToken(resp.Data.AccessToken)
 	c.helix.SetRefreshToken(resp.Data.RefreshToken)
 

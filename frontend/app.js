@@ -2,9 +2,12 @@
 const LANGS = {
   ru: {
     loading: 'загрузка...', not_authorized: 'не авторизован',
-    offline: 'offline', viewers: 'viewers',
+    offline: 'offline', reconnecting: 'reconnecting...', viewers: 'viewers',
     quit: 'Выход', logout_title: 'Выйти из аккаунта',
     auth_hint: 'Войдите через аккаунт стримера.', auth_btn: 'Войти через Twitch',
+    auth_code_hint: 'Перейдите на страницу и введите код:',
+    auth_code_copy: 'Скопировать', auth_code_copied: 'Скопировано!',
+    auth_waiting: 'Ожидание авторизации...',
     active_prediction: 'Активная ставка', templates: 'Шаблоны', create_prediction: 'Создать ставку',
     status_open: 'открыта', status_active: 'активна',
     participants: 'участников', points: 'поинтов',
@@ -43,13 +46,21 @@ const LANGS = {
     err_save_failed: 'Не удалось сохранить',
     err_index_range: 'Шаблон не найден',
     err_auth_start: 'Не удалось начать авторизацию',
+    err_network: 'Нет соединения с Twitch',
+    err_rate_limit: 'Слишком много запросов, подожди немного',
+    err_forbidden: 'Нет прав для этого действия',
+    err_twitch_server: 'Twitch временно недоступен',
+    err_twitch_rejected: 'Twitch отклонил запрос',
     session_expired: 'Сессия истекла, войдите снова',
   },
   uk: {
     loading: 'завантаження...', not_authorized: 'не авторизовано',
-    offline: 'offline', viewers: 'viewers',
+    offline: 'offline', reconnecting: 'reconnecting...', viewers: 'viewers',
     quit: 'Вихід', logout_title: 'Вийти з акаунту',
     auth_hint: 'Увійдіть через акаунт стримера.', auth_btn: 'Увійти через Twitch',
+    auth_code_hint: 'Перейдіть на сторінку та введіть код:',
+    auth_code_copy: 'Скопіювати', auth_code_copied: 'Скопійовано!',
+    auth_waiting: 'Очікування авторизації...',
     active_prediction: 'Активна ставка', templates: 'Шаблони', create_prediction: 'Створити ставку',
     status_open: 'відкрита', status_active: 'активна',
     participants: 'учасників', points: 'поінтів',
@@ -87,13 +98,21 @@ const LANGS = {
     err_save_failed: 'Не вдалося зберегти',
     err_index_range: 'Шаблон не знайдено',
     err_auth_start: 'Не вдалося розпочати авторизацію',
+    err_network: 'Немає з\'єднання з Twitch',
+    err_rate_limit: 'Забагато запитів, зачекайте трохи',
+    err_forbidden: 'Немає прав для цієї дії',
+    err_twitch_server: 'Twitch тимчасово недоступний',
+    err_twitch_rejected: 'Twitch відхилив запит',
     session_expired: 'Сесія закінчилася, увійдіть знову',
   },
   en: {
     loading: 'loading...', not_authorized: 'not authorized',
-    offline: 'offline', viewers: 'viewers',
+    offline: 'offline', reconnecting: 'reconnecting...', viewers: 'viewers',
     quit: 'Quit', logout_title: 'Log out',
     auth_hint: 'Sign in with the streamer\'s account.', auth_btn: 'Sign in with Twitch',
+    auth_code_hint: 'Go to the page and enter the code:',
+    auth_code_copy: 'Copy', auth_code_copied: 'Copied!',
+    auth_waiting: 'Waiting for authorization...',
     active_prediction: 'Active Prediction', templates: 'Templates', create_prediction: 'Create Prediction',
     status_open: 'open', status_active: 'active',
     participants: 'participants', points: 'points',
@@ -131,6 +150,11 @@ const LANGS = {
     err_save_failed: 'Failed to save',
     err_index_range: 'Template not found',
     err_auth_start: 'Failed to start authorization',
+    err_network: 'No connection to Twitch',
+    err_rate_limit: 'Too many requests, please wait',
+    err_forbidden: 'No permission for this action',
+    err_twitch_server: 'Twitch is temporarily unavailable',
+    err_twitch_rejected: 'Twitch rejected the request',
     session_expired: 'Session expired, please sign in again',
   }
 };
@@ -190,6 +214,7 @@ function applyLang() {
 let _templateCache = [];
 let _activePrediction = null;
 let _streamData = null;
+let _eventsubConnected = true;
 let _uiReady = false;
 let _devMode = false;
 let _devMock = null;
@@ -211,7 +236,11 @@ async function init() {
 
 // Displays the login screen and hides the main UI.
 function showAuthScreen() {
-  document.getElementById('auth-screen').style.display = '';
+  const box = document.getElementById('auth-screen');
+  box.innerHTML =
+    '<p style="color:#555;margin-bottom:20px;" data-i18n="auth_hint">' + esc(t('auth_hint')) + '</p>' +
+    '<button class="btn-twitch" onclick="startAuth()" data-i18n="auth_btn">' + esc(t('auth_btn')) + '</button>';
+  box.style.display = '';
   document.getElementById('main-ui').style.display = 'none';
   const hdr = document.getElementById('hdr-status');
   if (hdr) hdr.textContent = t('not_authorized');
@@ -227,24 +256,30 @@ function handleAuthExpired() {
 
 const LOGOUT_SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>';
 
-// Builds the authenticated header (user pill, logout, stream badge), loads data, registers events.
+// Builds the authenticated header (stream badge left, user + logout right), loads data, registers events.
 function showMainUI(login) {
   document.getElementById('auth-screen').style.display = 'none';
   document.getElementById('main-ui').style.display = '';
 
-  const header = document.querySelector('header');
   const hdrRight = document.getElementById('hdr-right');
+  const langSelect = document.getElementById('lang-select');
 
+  // Remove the pre-auth status pill
   const hdrStatus = document.getElementById('hdr-status');
   if (hdrStatus) hdrStatus.remove();
 
-  const userRow = document.createElement('div');
-  userRow.className = 'hdr-user-row';
+  // Stream badge: left side, after lang-select
+  const streamBadge = document.createElement('span');
+  streamBadge.className = 'pill pill-off';
+  streamBadge.id = 'stream-badge';
+  streamBadge.textContent = t('offline');
+  langSelect.after(streamBadge);
 
+  // User pill + logout: right side
   const userPill = document.createElement('span');
   userPill.className = 'pill pill-user';
   userPill.textContent = login;
-  userRow.appendChild(userPill);
+  hdrRight.appendChild(userPill);
 
   const logoutBtn = document.createElement('button');
   logoutBtn.className = 'hdr-btn hdr-btn-logout';
@@ -255,15 +290,7 @@ function showMainUI(login) {
     try { await window.go.server.Server.Logout(); } catch (_) {}
     location.reload();
   };
-  userRow.appendChild(logoutBtn);
-
-  const streamBadge = document.createElement('span');
-  streamBadge.className = 'pill pill-off';
-  streamBadge.id = 'stream-badge';
-  streamBadge.textContent = t('offline');
-  userRow.appendChild(streamBadge);
-
-  header.insertBefore(userRow, hdrRight);
+  hdrRight.appendChild(logoutBtn);
 
   _uiReady = true;
 
@@ -293,16 +320,48 @@ function registerEventListeners() {
     updateStreamBadge();
   });
 
+  window.runtime.EventsOn('eventsub:status', (status) => {
+    _eventsubConnected = (status === 'connected');
+    updateStreamBadge();
+  });
+
   window.runtime.EventsOn('auth:expired', handleAuthExpired);
 }
 
-// Initiates OAuth flow via Wails binding.
+// Initiates Device Code auth flow via Wails binding.
 async function startAuth() {
   try {
-    await window.go.server.Server.StartAuth();
+    const info = await window.go.server.Server.StartDeviceAuth();
+    showDeviceCode(info.user_code, info.verification_uri);
   } catch (e) {
     toast(t('auth_error') + translateError(String(e)));
   }
+}
+
+// Shows the device code UI: the user code, a copy button, and a waiting indicator.
+function showDeviceCode(userCode, verificationURI) {
+  const box = document.getElementById('auth-screen');
+  box.innerHTML =
+    '<p style="color:#555;margin-bottom:12px;">' + esc(t('auth_code_hint')) + '</p>' +
+    '<a href="#" class="device-code-link" id="device-link">' + esc(verificationURI) + '</a>' +
+    '<div class="device-code-box">' +
+      '<span class="device-code" id="device-code">' + esc(userCode) + '</span>' +
+      '<button class="btn-copy" id="btn-copy-code">' + esc(t('auth_code_copy')) + '</button>' +
+    '</div>' +
+    '<p class="device-waiting">' + esc(t('auth_waiting')) + '</p>';
+
+  document.getElementById('device-link').onclick = (e) => {
+    e.preventDefault();
+    window.runtime.BrowserOpenURL(verificationURI);
+  };
+
+  document.getElementById('btn-copy-code').onclick = () => {
+    navigator.clipboard.writeText(userCode).then(() => {
+      const btn = document.getElementById('btn-copy-code');
+      btn.textContent = t('auth_code_copied');
+      setTimeout(() => { btn.textContent = t('auth_code_copy'); }, 2000);
+    });
+  };
 }
 
 // Shows a temporary notification (type: 'err' or 'ok'), auto-hides after 3.5s.
@@ -396,11 +455,14 @@ function toggleSaveRow() {
   if (r.classList.contains('show')) document.getElementById('f-tmpl-name').focus();
 }
 
-// Updates the header badge to show LIVE + viewer count or "offline".
+// Updates the header badge to show LIVE, "offline", or "reconnecting...".
 function updateStreamBadge() {
   const b = document.getElementById('stream-badge');
   if (!b) return;
-  if (_streamData && (_streamData.Live || _streamData.live)) {
+  if (!_eventsubConnected) {
+    b.textContent = t('reconnecting');
+    b.className = 'pill pill-reconnecting';
+  } else if (_streamData && (_streamData.Live || _streamData.live)) {
     b.innerHTML = '<b class="live-label">LIVE</b>';
     b.className = 'pill pill-live';
   } else {
@@ -965,4 +1027,8 @@ init();
 initDevTrigger();
 if (window.runtime) {
   window.runtime.EventsOn('auth:complete', () => { location.reload(); });
+  window.runtime.EventsOn('auth:error', () => {
+    toast(t('auth_error') + t('err_network'));
+    showAuthScreen();
+  });
 }

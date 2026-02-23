@@ -16,12 +16,11 @@
 1. [dev.twitch.tv/console](https://dev.twitch.tv/console) → **Applications** → **Register Your Application**
 2. Заполнить:
    - **Name**: любое (например `TwitchPredict`)
-   - **OAuth Redirect URLs** (добавить все три — приложение автоматически выберет свободный порт):
-     - `http://localhost:17384/auth/callback`
-     - `http://localhost:27384/auth/callback`
-     - `http://localhost:37384/auth/callback`
+   - **Client Type**: **Public**
    - **Category**: Other
-3. Сохранить **Client ID** и сгенерировать **Client Secret**
+3. Сохранить **Client ID**
+
+> Redirect URL и Client Secret не нужны — приложение использует [Device Code Grant](https://dev.twitch.tv/docs/authentication/getting-tokens-oauth/#device-code-grant-flow).
 
 ## Сборка
 
@@ -29,9 +28,9 @@
 git clone <repo>
 cd TwitchPredict
 
-# Создать .env с кредами (пример в .env.example)
+# Создать .env (пример в .env.example)
 cp .env.example .env
-# Заполнить CLIENT_ID и CLIENT_SECRET в .env
+# Заполнить CLIENT_ID в .env
 
 make build          # macOS (.app)
 make build-win      # Windows x64 (.exe)
@@ -55,8 +54,9 @@ make dev
 ## Авторизация (один раз)
 
 1. При первом запуске в окне появляется кнопка **Войти через Twitch**
-2. Откроется браузер — авторизоваться под **аккаунтом стримера** (не модератора)
-3. После авторизации окно приложения автоматически вернётся на передний план
+2. Откроется браузер со страницей верификации Twitch
+3. В приложении отобразится **код** — ввести его на открывшейся странице
+4. После подтверждения приложение автоматически авторизуется
 
 Токены сохраняются в `.tokens.json` рядом с бинарником и переиспользуются при следующем запуске. Обновление токенов происходит автоматически.
 
@@ -75,10 +75,7 @@ make dev
 - **Отменить** — отменить ставку с подтверждением, все поинты возвращаются
 
 ### Язык интерфейса
-Переключатель RU / UA / EN в правом верхнем углу. Выбор сохраняется.
-
-### Завершение
-Кнопка **Выход** в правом углу хедера (с подтверждением). Закрытие окна также вызывает подтверждение.
+Переключатель RU / UA / EN в хедере, слева от статуса стрима. Выбор сохраняется в localStorage.
 
 ## Лимиты Twitch API
 
@@ -96,7 +93,7 @@ make dev
 
 ```
 TwitchPredict/
-├── .env                  # Креды (CLIENT_ID, CLIENT_SECRET) — в git не попадают
+├── .env                  # CLIENT_ID — в git не попадает
 ├── .env.example          # Шаблон .env
 ├── .gitignore
 ├── Makefile
@@ -115,22 +112,12 @@ TwitchPredict/
 │   ├── twitch/
 │   │   └── client.go     # Обёртка над Twitch Helix API (helix SDK)
 │   └── server/
-│       └── server.go     # Wails-биндинги, шаблоны, валидация, OAuth-колбэк
+│       └── server.go     # Wails-биндинги, шаблоны, валидация, Device Code auth
 └── build/
     ├── appicon.png
     ├── darwin/            # macOS-конфигурация (Info.plist)
     ├── windows/           # Windows-конфигурация (icon, manifest)
     └── bin/               # Результат сборки (в git не попадает)
-```
-
-## Конфигурация (опционально)
-
-Файл `config.yaml` рядом с бинарником. Если файла нет — используются дефолты.
-
-```yaml
-# Порты для OAuth-колбэка (приложение пробует по порядку, берёт первый свободный).
-# Каждый порт должен быть зарегистрирован в Twitch dev console.
-oauth_ports: [17384, 27384, 37384]
 ```
 
 ## Makefile
@@ -151,9 +138,12 @@ oauth_ports: [17384, 27384, 37384]
 
 | Операция | Endpoint | Scope |
 |----------|----------|-------|
-| Авторизация | `GET id.twitch.tv/oauth2/authorize` | `channel:manage:predictions` |
+| Авторизация (Device Code) | `POST id.twitch.tv/oauth2/device` | `channel:manage:predictions` |
+| Обмен кода на токен | `POST id.twitch.tv/oauth2/token` | — |
 | Получить текущего пользователя | `GET /helix/users` | — |
 | Создать ставку | `POST /helix/predictions` | `channel:manage:predictions` |
 | Получить ставки | `GET /helix/predictions` | `channel:manage:predictions` |
 | Завершить/отменить/заблокировать | `PATCH /helix/predictions` | `channel:manage:predictions` |
 | Статус стрима | `GET /helix/streams` | — |
+| EventSub подписки | `POST /helix/eventsub/subscriptions` | — |
+| EventSub WebSocket | `wss://eventsub.wss.twitch.tv/ws` | — |

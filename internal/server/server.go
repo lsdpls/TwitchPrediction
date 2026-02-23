@@ -6,10 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,14 +21,6 @@ import (
 
 const userTemplatesFile = "templates.json"
 
-// oauthSuccessHTML is the page shown after successful OAuth authorization.
-const oauthSuccessHTML = `<!DOCTYPE html><html>` +
-	`<body style="background:#0e0e10;color:#efeff1;font-family:system-ui;` +
-	`display:flex;align-items:center;justify-content:center;height:100vh">` +
-	`<div style="text-align:center"><h2 style="color:#bf94ff">` +
-	`&#10003; TwitchPredict</h2></div></body>` +
-	`<script>window.close()</script></html>`
-
 var errNotAuthenticated = errors.New("err:not_authenticated")
 
 // PredictionTemplate is a reusable prediction preset stored on disk.
@@ -41,19 +31,9 @@ type PredictionTemplate struct {
 	DurationSeconds int      `json:"duration_seconds"`
 }
 
-// DefaultOAuthPorts are tried in order when starting the OAuth callback listener.
-// Each port must be registered as a redirect URI in the Twitch developer console:
-//
-//	http://localhost:17384/auth/callback
-//	http://localhost:27384/auth/callback
-//	http://localhost:37384/auth/callback
-var DefaultOAuthPorts = []int{17384, 27384, 37384}
-
 // Config holds parameters needed to initialize the server.
 type Config struct {
-	ClientID     string
-	ClientSecret string //nolint:gosec // config struct, not a hardcoded secret
-	OAuthPorts   []int
+	ClientID string
 }
 
 // Server ties the Twitch API client, templates, and Wails bindings together.
@@ -63,21 +43,21 @@ type Server struct {
 	userTemplates []PredictionTemplate
 	tmplMu        sync.RWMutex
 	wailsCtx      context.Context
-	oauthMu       sync.Mutex
-	oauthSrv      *http.Server
-	eventSub   *eventsub.Client
-	eventSubMu sync.Mutex
+	authMu        sync.Mutex
+	authCancel    context.CancelFunc
+	eventSub      *eventsub.Client
+	eventSubMu    sync.Mutex
 }
 
 // New creates a Server, restores saved tokens and templates from disk.
 // When credentials are empty (binding generation mode), returns a valid but inert server.
 func New(cfg Config) (*Server, error) {
-	if cfg.ClientID == "" || cfg.ClientSecret == "" {
-		slog.Warn("credentials not set — auth will be unavailable")
+	if cfg.ClientID == "" {
+		slog.Warn("CLIENT_ID not set — auth will be unavailable")
 		return &Server{cfg: cfg}, nil
 	}
 
-	tc, err := twitch.NewClient(cfg.ClientID, cfg.ClientSecret)
+	tc, err := twitch.NewClient(cfg.ClientID)
 	if err != nil {
 		return nil, fmt.Errorf("create twitch client: %w", err)
 	}
@@ -110,17 +90,10 @@ func (s *Server) OnStartup(ctx context.Context) {
 	}
 }
 
-// OnShutdown stops EventSub, the stream ticker, and any pending OAuth listener.
+// OnShutdown stops EventSub and cancels any pending device code auth polling.
 func (s *Server) OnShutdown(_ context.Context) {
 	s.stopEventSub()
-	s.oauthMu.Lock()
-	if s.oauthSrv != nil {
-		if err := s.oauthSrv.Close(); err != nil {
-			slog.Warn("close oauth server on shutdown", "error", err)
-		}
-		s.oauthSrv = nil
-	}
-	s.oauthMu.Unlock()
+	s.cancelAuth()
 }
 
 // OnBeforeClose allows the window to close immediately (cleanup happens in OnShutdown).
@@ -147,26 +120,93 @@ func (s *Server) GetStatus() map[string]any {
 	}
 }
 
-// StartAuth generates an OAuth URL, starts a callback listener, and opens the browser.
-func (s *Server) StartAuth() (string, error) {
+// cancelAuth cancels any in-flight device code polling.
+func (s *Server) cancelAuth() {
+	s.authMu.Lock()
+	if s.authCancel != nil {
+		s.authCancel()
+		s.authCancel = nil
+	}
+	s.authMu.Unlock()
+}
+
+// StartDeviceAuth begins the Device Code Grant flow: requests a user code from Twitch,
+// opens the verification page in the browser, and starts background polling.
+// Returns the user code and verification URI for the frontend to display.
+func (s *Server) StartDeviceAuth() (map[string]any, error) {
 	if s.twitch == nil {
-		return "", errors.New("err:auth_start")
+		return nil, errors.New("err:auth_start")
 	}
-	state := auth.RandomState()
 
-	port, err := s.startOAuthListener(state)
+	// Cancel any previous auth attempt.
+	s.cancelAuth()
+
+	info, err := s.twitch.RequestDeviceCode()
 	if err != nil {
-		slog.Error("oauth listener start", "error", err)
-		return "", errors.New("err:auth_start")
+		slog.Error("device code request", "error", err)
+		return nil, errors.New("err:auth_start")
 	}
 
-	redirectURI := fmt.Sprintf("http://localhost:%d/auth/callback", port)
-	s.twitch.SetRedirectURI(redirectURI)
-	authURL := s.twitch.AuthorizationURL(state)
+	wailsRuntime.BrowserOpenURL(s.wailsCtx, info.VerificationURI)
 
-	wailsRuntime.BrowserOpenURL(s.wailsCtx, authURL)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(info.ExpiresIn)*time.Second)
+	s.authMu.Lock()
+	s.authCancel = cancel
+	s.authMu.Unlock()
 
-	return authURL, nil
+	go s.pollDeviceAuth(ctx, info.DeviceCode, time.Duration(info.Interval)*time.Second)
+
+	return map[string]any{
+		"user_code":        info.UserCode,
+		"verification_uri": info.VerificationURI,
+		"expires_in":       info.ExpiresIn,
+	}, nil
+}
+
+// pollDeviceAuth polls Twitch until the user completes authorization or the code expires.
+func (s *Server) pollDeviceAuth(ctx context.Context, deviceCode string, interval time.Duration) {
+	defer s.cancelAuth()
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			if s.wailsCtx != nil {
+				wailsRuntime.EventsEmit(s.wailsCtx, "auth:error")
+			}
+			return
+		case <-ticker.C:
+			tokens, err := s.twitch.PollDeviceToken(deviceCode)
+			if err != nil {
+				slog.Error("device auth poll", "error", err)
+				if s.wailsCtx != nil {
+					wailsRuntime.EventsEmit(s.wailsCtx, "auth:error")
+				}
+				return
+			}
+			if tokens == nil {
+				continue // authorization pending
+			}
+
+			if err := auth.SaveTokens(tokens); err != nil {
+				slog.Error("save tokens", "error", err)
+				if s.wailsCtx != nil {
+					wailsRuntime.EventsEmit(s.wailsCtx, "auth:error")
+				}
+				return
+			}
+			s.twitch.SetTokens(tokens)
+			s.startEventSub()
+
+			if s.wailsCtx != nil {
+				login := s.twitch.BroadcasterLogin()
+				wailsRuntime.EventsEmit(s.wailsCtx, "auth:complete", login)
+			}
+			return
+		}
+	}
 }
 
 // Logout clears tokens from disk, resets the Twitch client, and stops EventSub.
@@ -374,6 +414,33 @@ func (s *Server) OnStreamOffline() {
 	}
 }
 
+// OnDisconnect notifies the frontend that the EventSub connection was lost.
+func (s *Server) OnDisconnect() {
+	if s.wailsCtx != nil {
+		wailsRuntime.EventsEmit(s.wailsCtx, "eventsub:status", "disconnected")
+	}
+}
+
+// OnReconnect resyncs state after an EventSub reconnection.
+// Twitch does not replay events lost during downtime, so we poll the REST API
+// to catch any prediction or stream status changes that were missed.
+func (s *Server) OnReconnect() {
+	if s.wailsCtx == nil {
+		return
+	}
+	wailsRuntime.EventsEmit(s.wailsCtx, "eventsub:status", "connected")
+	if pred, err := s.twitch.GetActivePrediction(); err != nil {
+		slog.Warn("resync: get active prediction", "error", err)
+	} else {
+		wailsRuntime.EventsEmit(s.wailsCtx, "prediction:update", pred)
+	}
+	if st, err := s.twitch.GetStreamStatus(); err != nil {
+		slog.Warn("resync: get stream status", "error", err)
+	} else {
+		wailsRuntime.EventsEmit(s.wailsCtx, "stream:update", st)
+	}
+}
+
 // OnAuthRevoked handles EventSub authorization revocation.
 // Runs cleanup in a goroutine to avoid deadlocking the EventSub read loop
 // (stopEventSub waits for the read loop to exit, but we're called from it).
@@ -439,117 +506,6 @@ func (s *Server) stopEventSub() {
 	slog.Info("eventsub: stopped")
 }
 
-// --- OAuth ---
-
-// startOAuthListener tries each configured OAuth port in order and starts a
-// temporary HTTP server on the first available one. Returns the bound port.
-func (s *Server) startOAuthListener(state string) (int, error) {
-	s.oauthMu.Lock()
-	defer s.oauthMu.Unlock()
-
-	if s.oauthSrv != nil {
-		if err := s.oauthSrv.Close(); err != nil {
-			slog.Warn("close previous oauth listener", "error", err)
-		}
-		s.oauthSrv = nil
-	}
-
-	var ln net.Listener
-	var boundPort int
-	for _, port := range s.cfg.OAuthPorts {
-		var err error
-		ln, err = (&net.ListenConfig{}).Listen(context.Background(), "tcp", ":"+strconv.Itoa(port))
-		if err == nil {
-			boundPort = port
-			break
-		}
-		slog.Debug("oauth port busy, trying next", "port", port, "error", err)
-	}
-	if ln == nil {
-		return 0, fmt.Errorf("all OAuth ports busy: %v", s.cfg.OAuthPorts)
-	}
-
-	mux := http.NewServeMux()
-	srv := &http.Server{
-		Handler:           mux,
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-	s.oauthSrv = srv
-
-	mux.HandleFunc("/auth/callback", s.oauthCallbackHandler(srv, state))
-
-	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			slog.Error("oauth listener", "error", err)
-		}
-	}()
-
-	slog.Info("oauth listener started", "port", boundPort)
-	return boundPort, nil
-}
-
-// oauthCallbackHandler returns the handler for the OAuth redirect from Twitch.
-func (s *Server) oauthCallbackHandler(srv *http.Server, state string) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("state") != state {
-			http.Error(w, "invalid state", http.StatusBadRequest)
-			return
-		}
-		code := r.URL.Query().Get("code")
-		if code == "" {
-			http.Error(w, "missing code", http.StatusBadRequest)
-			return
-		}
-		if err := s.completeOAuth(w, srv, code); err != nil { //nolint:contextcheck // EventSub uses background ctx
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-		}
-	}
-}
-
-// completeOAuth exchanges the auth code, persists tokens, starts EventSub,
-// and emits auth:complete event.
-func (s *Server) completeOAuth(w http.ResponseWriter, srv *http.Server, code string) error {
-	tokens, err := s.twitch.ExchangeCode(code)
-	if err != nil {
-		return fmt.Errorf("auth failed: %w", err)
-	}
-	if err := auth.SaveTokens(tokens); err != nil {
-		return fmt.Errorf("save tokens: %w", err)
-	}
-	s.twitch.SetTokens(tokens)
-
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if _, err := fmt.Fprint(w, oauthSuccessHTML); err != nil {
-		slog.Error("write oauth success page", "error", err)
-	}
-
-	go func() {
-		s.shutdownOAuthServer(srv)
-		s.startEventSub()
-		if s.wailsCtx != nil {
-			login := s.twitch.BroadcasterLogin()
-			wailsRuntime.EventsEmit(s.wailsCtx, "auth:complete", login)
-		}
-	}()
-	return nil
-}
-
-// shutdownOAuthServer brings the window to front and closes the temporary OAuth listener.
-func (s *Server) shutdownOAuthServer(srv *http.Server) {
-	time.Sleep(300 * time.Millisecond)
-	if s.wailsCtx != nil {
-		wailsRuntime.WindowShow(s.wailsCtx)
-		wailsRuntime.WindowSetAlwaysOnTop(s.wailsCtx, true)
-		wailsRuntime.WindowSetAlwaysOnTop(s.wailsCtx, false)
-	}
-	s.oauthMu.Lock()
-	if err := srv.Close(); err != nil {
-		slog.Warn("close oauth server", "error", err)
-	}
-	s.oauthSrv = nil
-	s.oauthMu.Unlock()
-}
-
 // --- Helpers ---
 
 // requireAuth returns an error if the user is not authenticated.
@@ -560,10 +516,19 @@ func (s *Server) requireAuth() error {
 	return nil
 }
 
-// handleTwitchErr checks for 401 and resets session; returns the error for the binding caller.
+// handleTwitchErr classifies a Twitch API or network error into a user-facing
+// "err:*" code and logs the full technical detail for debugging.
 func (s *Server) handleTwitchErr(err error) error {
 	var apiErr *twitch.APIError
-	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnauthorized {
+	if !errors.As(err, &apiErr) {
+		slog.Warn("twitch network error", "error", err)
+		return errors.New("err:network")
+	}
+
+	slog.Warn("twitch API error", "status", apiErr.StatusCode, "op", apiErr.Op, "msg", apiErr.Msg)
+
+	switch {
+	case apiErr.StatusCode == http.StatusUnauthorized:
 		s.stopEventSub()
 		if s.twitch != nil {
 			s.twitch.Reset()
@@ -575,8 +540,15 @@ func (s *Server) handleTwitchErr(err error) error {
 			wailsRuntime.EventsEmit(s.wailsCtx, "auth:expired")
 		}
 		return errNotAuthenticated
+	case apiErr.StatusCode == http.StatusForbidden:
+		return errors.New("err:forbidden")
+	case apiErr.StatusCode == http.StatusTooManyRequests:
+		return errors.New("err:rate_limit")
+	case apiErr.StatusCode >= 500:
+		return errors.New("err:twitch_server")
+	default:
+		return errors.New("err:twitch_rejected")
 	}
-	return err
 }
 
 // validatePrediction checks title, outcomes, and duration against Twitch API limits.
